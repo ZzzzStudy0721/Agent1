@@ -18,8 +18,11 @@ reports/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Personal notes — never push (repo is shown to interviewers)
 面试话术.md
 面试问答手册.md
+读代码进度.md
 
 # langgraph dev local state (threads/checkpoints)
 .langgraph_api/
