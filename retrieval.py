@@ -35,17 +35,23 @@ def rrf_fusion(vector_results: list, bm25_results: list, k: int = RRF_K, top_k: 
     """RRF（Reciprocal Rank Fusion，倒数排名融合）：score(d) = sum(1 / (k + rank_i(d)))。
 
     在任一列表中排名靠前的 chunk 都能胜出；在两个列表中都靠前的胜出最多。
+
+    去重键用 page_content 而不是对象 id：两路召回的数据源不同——向量路从
+    Chroma 反序列化出新对象，BM25 路返回内存里的原对象，对象 id 永远对不上，
+    同一段内容会被当成两条各记一份分、还占两个候选位（2026-10-11 实测修复）。
     """
     scores = {}
-    chunk_by_id = {}
+    chunk_by_key = {}
     for rank, c in enumerate(vector_results):
-        chunk_by_id[id(c)] = c
-        scores[id(c)] = scores.get(id(c), 0.0) + 1.0 / (k + rank + 1)
+        key = c.page_content
+        chunk_by_key[key] = c
+        scores[key] = scores.get(key, 0.0) + 1.0 / (k + rank + 1)
     for rank, c in enumerate(bm25_results):
-        chunk_by_id[id(c)] = c
-        scores[id(c)] = scores.get(id(c), 0.0) + 1.0 / (k + rank + 1)
+        key = c.page_content
+        chunk_by_key[key] = c
+        scores[key] = scores.get(key, 0.0) + 1.0 / (k + rank + 1)
     ranked = sorted(scores, key=scores.get, reverse=True)[:top_k]
-    return [chunk_by_id[cid] for cid in ranked]
+    return [chunk_by_key[key] for key in ranked]
 
 
 class Reranker:
