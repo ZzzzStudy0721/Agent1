@@ -38,10 +38,37 @@ def test_sanitize_decision():
         agent.Decision(action="switch_topic", topic_index=1), TOPICS, [1]
     )
     assert d.topic_index == 2
-    # followup / end pass through untouched
-    d = agent._sanitize_decision(agent.Decision(action="followup"), TOPICS, [])
-    assert d.action == "followup"
+    # end passes through untouched
     d = agent._sanitize_decision(agent.Decision(action="end"), TOPICS, [])
+    assert d.action == "end"
+
+
+def test_followup_without_a_topic_anchor_opens_one():
+    """开局（current_topic == 0）的 followup 必须强制改成开话题。
+
+    否则追问会落到「自由话题」分支：既不受话题锚点约束，也不进 covered，
+    开局连问 MAX_FOLLOWUPS 轮才被护栏强制切走。同一个输入下 LLM 有时选
+    switch_topic、有时选 followup（实测两种都出现过），不能靠模型自觉。
+    """
+    d = agent._sanitize_decision(
+        agent.Decision(action="followup"), TOPICS, [], current_topic=0, topic_rounds=0
+    )
+    assert d.action == "switch_topic"
+    assert d.topic_index == 1, "开局必须落在第一个未覆盖话题上"
+    # 即使模型自己填了个 topic_index，也以未覆盖的第一个为准
+    d = agent._sanitize_decision(
+        agent.Decision(action="followup", topic_index=3),
+        TOPICS,
+        [1],
+        current_topic=0,
+        topic_rounds=0,
+    )
+    assert d.action == "switch_topic"
+    assert d.topic_index == 2
+    # 话题全被覆盖时没有话题可开，直接结束
+    d = agent._sanitize_decision(
+        agent.Decision(action="followup"), TOPICS, [1, 2, 3], current_topic=0, topic_rounds=0
+    )
     assert d.action == "end"
 
 
@@ -113,6 +140,7 @@ def test_live_short_answer_round():
 if __name__ == "__main__":
     test_valid_topic_index()
     test_sanitize_decision()
+    test_followup_without_a_topic_anchor_opens_one()
     test_followup_cap_guardrail()
     test_route_start_guardrails()
     test_route_after_decision()

@@ -336,12 +336,16 @@ def _sanitize_decision(
     d: Decision, topics: list, covered: list, current_topic: int = 0, topic_rounds: int = 0
 ) -> Decision:
     """对 LLM 决策施加程序化 guardrails：
+    - 还没有话题锚点（开局）时，followup 请求会被强制改成立刻开一个话题；
     - 当前话题的追问已达 MAX_FOLLOWUPS 轮后，followup 请求会被强制切换到一个
       未覆盖的话题（没有剩余话题时则结束）；
     - switch_topic 请求必须指向一个未覆盖的话题，否则结束。
     """
-    if d.action == 'followup' and topic_rounds >= MAX_FOLLOWUPS:
-        # 当前话题已追问到上限：即使 LLM 想继续深挖，也强制切走。
+    if d.action == 'followup' and (current_topic == 0 or topic_rounds >= MAX_FOLLOWUPS):
+        # 两种情况都强制开新话题：
+        # 1) current_topic == 0（开局）：此时追问会落到「自由话题」，既不受
+        #    话题锚点约束、也永远不会进 covered，开局就先飘掉 3 轮；
+        # 2) 当前话题已追问到上限：即使 LLM 想继续深挖，也强制切走。
         # 这里把 current_topic 视为已覆盖，这样强制切换永远不会又落回
         # 我们正想离开的那个话题。
         available = covered + ([current_topic] if current_topic else [])
