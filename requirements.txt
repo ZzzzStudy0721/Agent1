@@ -12,7 +12,7 @@ rank-bm25
 jieba
 fastapi
 uvicorn
-streamlit
+streamlit>=1.63  # 低于此版本按 Ctrl+C 复制文字会弹出「清除缓存」确认框（streamlit#2566）
 plotly
 python-dotenv
 pydantic
