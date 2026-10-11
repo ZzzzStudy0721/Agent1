@@ -1,8 +1,12 @@
-"""面试历史记录（reports/history.json）的读写。
+"""面试历史记录（reports/history.json）与整场会话数据（reports/sessions/）的读写。
 
 有意做成独立模块、且只依赖标准库：Streamlit 页面一打开就要读它，
 如果把它挂在 agent.py 上，首屏又会被 torch / sentence-transformers
 的加载阻塞 1-2 分钟（那是 H1 修过的老毛病）。
+
+history.json 存的是每场的成绩摘要（供 UI 画趋势图）；
+sessions/*.json 存的是每场的完整轮次明细（供离线评估脚本打分，
+例如逐轮判断决策路由是否正确、提问质量几何）。
 
 每条记录形如：
     {
@@ -24,6 +28,7 @@
 import json
 import logging
 import os
+import time
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 REPORTS_DIR = os.path.join(BASE_DIR, 'reports')
@@ -79,3 +84,50 @@ def record_history(entry: dict) -> None:
             json.dump(history, f, ensure_ascii=False, indent=2)
     except Exception as e:
         logger.warning('failed to record interview history (%s)', e)
+
+
+def save_session(session: dict) -> str:
+    """把一场面试的完整轮次明细落盘到 reports/sessions/，返回文件路径。
+
+    与 record_history 的区别：那是每场的成绩摘要（一行一条，供 UI 画图），
+    这是全场对话明细（每轮的决策、话题、提问、回答），供离线评估脚本
+    逐轮打分 —— 真实跑一场不该只留下分数，过程数据才是复盘的依据。
+
+    写入失败只记日志、不抛异常：面试已经跑完，不能因为存档失败
+    把收尾流程弄崩（调用方在 graph 节点里）。
+    """
+    try:
+        sessions_dir = os.path.join(REPORTS_DIR, 'sessions')
+        os.makedirs(sessions_dir, exist_ok=True)
+        stamp = session.get('stamp') or time.strftime('%Y%m%d_%H%M')
+        path = os.path.join(sessions_dir, f'session_{stamp}.json')
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(session, f, ensure_ascii=False, indent=2)
+        return path
+    except Exception as e:
+        logger.warning('failed to save session (%s)', e)
+        return ''
+
+def load_sessions() -> list:
+    """读取全部会话明细，按文件名排序（即时间顺序）；目录缺失时返回空列表。
+
+    与 load_history 一样，读取失败不能让调用方崩掉 —— 最坏情况
+    也就是「还没有可评估的会话」。
+    """
+    sessions_dir = os.path.join(REPORTS_DIR, 'sessions')
+    if not os.path.isdir(sessions_dir):
+        return []
+    out = []
+    for name in sorted(os.listdir(sessions_dir)):
+        if not name.endswith('.json'):
+            continue
+        try:
+            with open(os.path.join(sessions_dir, name), encoding='utf-8') as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError) as e:
+            logger.warning('session file %s unreadable (%s), skipped', name, e)
+            continue
+        if isinstance(data, dict):
+            data.setdefault('file', name)
+            out.append(data)
+    return out

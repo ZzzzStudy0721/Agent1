@@ -15,6 +15,7 @@
 - **流式输出 + 异步服务**：`/chat` 走 SSE 边生成边返回；端点异步 + 检索放线程池（asyncio.to_thread），事件循环不阻塞
 - **Langfuse 追踪**：配置 key 后所有 LLM 调用自动上报 trace（token 成本、延迟）；未配置零开销
 - **对话质量评估（LLM-as-judge）**：三维 rubric（相关性/具体性/深挖引导力）1-5 分带锚点，judge 与生成端异源防偏袒；决策路由用人工标注比对算准确率；judge 自身有人工抽样一致性验证
+- **会话落盘 + 单场评估**：每场面试结束自动把逐轮明细（决策动作、话题、问答原文）存到 `reports/sessions/`；`evaluation/eval_session.py` 可对任意一场真实面试逐轮跑 judge 并出报告。报告先看**决策分布**——追问占比为 0 意味着决策路由没在工作（曾因 structured output 静默失败整场零追问，只有这个指标能看出来）
 - **引用溯源 + 无出处拒答**：检索层向量相似度门限（0.2）硬约束，搜不到相关内容直接拒答，LLM 无编造空间
 - **LangGraph Harness 调试**：`langgraph dev` 一条命令起本地服务 + 网页调试 UI（无需自研前端），图内 `interrupt()` 驱动多轮对话、平台按 thread 托管状态，每轮的 state / 决策路由 / 消息流都可在 UI 里逐步回放
 - **自由对话式面试官**：无固定题单，面试官即兴提问 + 深入追问，最接近真人面试
@@ -161,6 +162,7 @@ pytest tests/                     # 一键全跑；无 DEEPSEEK_API_KEY 时自�
 pytest tests/ -m "not live"       # 只跑不依赖 API key 的纯逻辑测试
 python tests/eval_retrieval.py    # 四模式消融评估（单独跑）
 python evaluation/eval_judge.py   # 对话质量评估：三场景面试 + LLM-as-judge 跑分（单独跑）
+python evaluation/eval_session.py # 单场真实面试评估：读落盘的会话明细 + judge 跑分（单独跑）
 ```
 
 CI：`.github/workflows/tests.yml`，push 后 GitHub Actions 自动跑（无 key 跑纯逻辑套件，配 `DEEPSEEK_API_KEY` secret 后连 live 测试一起跑）。
@@ -178,7 +180,8 @@ CI：`.github/workflows/tests.yml`，push 后 GitHub Actions 自动跑（无 key
 ├── settings.py       # pydantic-settings 集中配置，缺 key 启动即报错
 ├── api.py            # FastAPI 服务层（/chat SSE 流式、/upload）
 ├── ui.py             # Streamlit 界面（问答 + 模拟面试）
-├── evaluation/       # 对话质量评估（LLM-as-judge 跑分 + 路由标注模板 + 报告）
+├── evaluation/       # 对话质量评估（LLM-as-judge 跑分 + 路由标注模板 + 单场评估 + 报告）
+├── reports/          # 每场面试的报告、成绩历史与会话明细（gitignore）
 ├── data/             # 知识库（gitignore）
 ├── tests/            # 测试脚本 + 23 题测试集
 └── chroma_db/        # 向量库持久化（gitignore）

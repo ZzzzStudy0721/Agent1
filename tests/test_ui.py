@@ -101,9 +101,10 @@ def test_interview_page_renders_upload_area():
 def test_history_module_stays_standard_library_only():
     """ui.py imports history at module level, so history must not grow a heavy
     dependency (torch / langchain / streamlit) — that would put the 1-2 minute
-    page-load block right back."""
+    page-load block right back. The allow-list is standard-library modules
+    only; adding another stdlib one is fine, anything else is not."""
     tree = ast.parse(open(os.path.join(BASE_DIR, "history.py"), encoding="utf-8").read())
-    assert _top_level_imports(tree) <= {"json", "logging", "os"}
+    assert _top_level_imports(tree) <= {"json", "logging", "os", "time"}
 
 
 def test_history_area_invites_the_first_interview(monkeypatch, tmp_path):

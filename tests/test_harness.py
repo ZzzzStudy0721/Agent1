@@ -336,3 +336,76 @@ def test_finished_thread_gets_closing_note(monkeypatch):
     result2 = graph.invoke({"messages": [HumanMessage(content="再问一下？")]}, config)
     assert "__interrupt__" not in result2
     assert result2["messages"][-1].content == agent.FINISHED_NOTE
+
+
+class _ScriptedDecisionLLM(FakeLLM):
+    """按顺序返回预设决策的 FakeLLM：用来跑一场有多个动作的面试。"""
+
+    def __init__(self, decisions, **kwargs):
+        super().__init__(**kwargs)
+        self._decisions = list(decisions)
+        self._i = 0
+
+    def with_structured_output(self, schema, **kwargs):
+        self.methods.append(kwargs.get("method"))
+        if schema is agent.InterviewScore:
+            return _Structured(self._score)
+        d = self._decisions[min(self._i, len(self._decisions) - 1)]
+        self._i += 1
+        return _Structured(d)
+
+
+def test_session_dump_records_every_turn(monkeypatch, tmp_path):
+    """整场跑完后，会话明细要落盘：每轮的决策、话题、提问、回答都要在。
+
+    这是离线评估（追问占比、逐轮提问打分）唯一的数据来源，也是
+    「跑一场真实面试」与「留下可分析的数据」之间的那一步。"""
+    monkeypatch.setattr(history, "REPORTS_DIR", str(tmp_path))
+    monkeypatch.setattr(agent, "REPORTS_DIR", str(tmp_path))
+    monkeypatch.setattr(agent, "prepare_topics", lambda n=8: TOPICS)
+    monkeypatch.setattr(agent, "verify_answer", lambda answer: "无冲突")
+    llm = _ScriptedDecisionLLM([
+        agent.Decision(action="switch_topic", topic_index=1),
+        agent.Decision(action="followup"),
+        agent.Decision(action="end"),
+    ])
+    monkeypatch.setattr(agent.models, "get_chat_model", lambda temperature=0: llm)
+
+    graph = agent.build_interview_graph(MemorySaver())
+    config, _ = _start(graph, "t-session-dump")
+    graph.invoke(Command(resume="我是应届生，毕设做车辆检测。"), config)
+    graph.invoke(Command(resume="用了 YOLOv8n，35FPS。"), config)
+    result = graph.invoke(Command(resume="还需要时间准备。"), config)
+
+    assert result["finished"]
+    sessions = history.load_sessions()
+    assert len(sessions) == 1
+    turns = sessions[0]["turns"]
+    # 两个提问轮各一条记录；结束那轮没有提问，也不该混进来
+    assert [t["action"] for t in turns] == ["switch_topic", "followup"]
+    assert [t["question"] for t in turns] == ["追问：请补充量化数据。"] * 2
+    assert turns[0]["topic"] == TOPICS[0]
+    # 回答按消息顺序配对，不能把结束那轮的输入错配到第一轮
+    assert turns[0]["answer"] == "我是应届生，毕设做车辆检测。"
+    assert turns[1]["answer"] == "用了 YOLOv8n，35FPS。"
+
+
+def test_turns_accumulate_across_rounds(monkeypatch, tmp_path):
+    """turns 是累加字段：每轮的决策都要保留，不能被下一轮覆盖。"""
+    monkeypatch.setattr(history, "REPORTS_DIR", str(tmp_path))
+    monkeypatch.setattr(agent, "REPORTS_DIR", str(tmp_path))
+    monkeypatch.setattr(agent, "prepare_topics", lambda n=8: TOPICS)
+    monkeypatch.setattr(agent, "verify_answer", lambda answer: "无冲突")
+    llm = _ScriptedDecisionLLM([
+        agent.Decision(action="switch_topic", topic_index=1),
+        agent.Decision(action="switch_topic", topic_index=2),
+    ])
+    monkeypatch.setattr(agent.models, "get_chat_model", lambda temperature=0: llm)
+
+    graph = agent.build_interview_graph(MemorySaver())
+    config, _ = _start(graph, "t-turns-accumulate")
+    result = graph.invoke(Command(resume="第一轮回答。"), config)
+    result = graph.invoke(Command(resume="第二轮回答。"), config)
+
+    assert [t["topic"] for t in result["turns"]] == [TOPICS[0], TOPICS[1]]
+    assert [t["round"] for t in result["turns"]] == [1, 2]

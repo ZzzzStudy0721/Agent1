@@ -32,7 +32,7 @@ if sys.platform == 'win32':
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 
 import app
-from history import DEFAULT_JOB, SCORE_DIMENSIONS, record_history
+from history import DEFAULT_JOB, SCORE_DIMENSIONS, record_history, save_session
 from langchain_chroma import Chroma
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
@@ -106,6 +106,24 @@ class InterviewScore(BaseModel):
     improvement: str = Field(description='最需改进的 1 个问题')
 
 
+def _merge_turns(left: list, right: list) -> list:
+    """按轮次合并 turns，同一轮只保留一条记录。
+
+    不能直接用 operator.add：turn 子图的状态合并回父图时 reducer 会被
+    再应用一次，父图历史会被整个重复累加（实测 1→3→7 条）。以 round
+    为键去重后，重复合并是幂等的。
+    """
+    merged = {
+        t['round']: t
+        for t in (left or [])
+        if isinstance(t, dict) and t.get('round') is not None
+    }
+    for t in right or []:
+        if isinstance(t, dict) and t.get('round') is not None:
+            merged[t['round']] = t
+    return [merged[k] for k in sorted(merged)]
+
+
 class InterviewState(TypedDict):
     # add_messages（而非普通 append）：把 Harness UI 发来的 dict
     # 在进入状态时规范化为 HumanMessage/AIMessage 对象。
@@ -116,6 +134,7 @@ class InterviewState(TypedDict):
     topic_round_count: int  # 当前话题已追问的轮数（由程序维护）
     round_count: int  # 到目前为止的面试官轮数
     decision: dict  # {"action": ..., "topic_index": ...}，由 decision 节点写入
+    turns: Annotated[list, _merge_turns]  # 每轮的决策与提问记录，供落盘与离线评估使用
     output: Annotated[str, operator.add]  # 本轮新增的文本
     finished: bool
     score: dict  # 复盘的 InterviewScore.model_dump()，未结束/评分失败时为空
@@ -466,7 +485,45 @@ def interviewer_node(state: InterviewState) -> dict:
         'topic_round_count': topic_rounds,
         'covered_topics': covered,
         'round_count': state['round_count'] + 1,
+        'turns': [
+            {
+                'round': state['round_count'] + 1,
+                'action': d['action'],
+                'topic_index': current_topic,
+                'topic': topics[current_topic - 1] if current_topic else '',
+                'question': text,
+            }
+        ],
     }
+
+
+def _build_turns(state: InterviewState) -> list:
+    """把轮次记录与候选人的回答配对，供落盘和离线评估使用。
+
+    每轮的决策/提问由 interviewer_node 在提问时写入 turns，回答要到下一轮
+    才作为 human message 进入状态，所以在这里按消息顺序配对：面试官的 AI
+    消息是提问，紧随其后的候选人消息才算这一问的回答。
+
+    按数量截取会错位，因为不对应问题的消息两端都可能有：Harness 下候选人
+    可以不经过问候语直接发一条消息开跑（开头多一条），结束那轮的候选人
+    输入也没有对应的问题（末尾多一条）。
+    """
+    turns = list(state.get('turns') or [])
+    answers = []
+    awaiting = False  # 上一条消息是否为面试官的提问
+    for m in state['messages']:
+        if m.type == 'ai':
+            awaiting = True
+        elif m.type == 'human':
+            if awaiting:
+                answers.append(m.content)
+            awaiting = False
+    if len(answers) > len(turns):
+        answers = answers[:len(turns)]
+    return [
+        {**t, 'answer': answers[i] if i < len(answers) else ''}
+        for i, t in enumerate(turns)
+    ]
 
 
 def _format_score(score: InterviewScore) -> str:
@@ -550,6 +607,18 @@ def wrap_node(state: InterviewState) -> dict:
             'report': report_file,
             **score_data,
         })
+    # 全场轮次明细落盘：真实跑一场不该只留下分数，每轮的决策（追问还是切题）、
+    # 话题走向和问答原文才是评估面试官表现、复现问题的依据。
+    save_session({
+        'stamp': stamp,
+        'time': time.strftime('%Y-%m-%d %H:%M'),
+        'job': DEFAULT_JOB,
+        'rounds': state['round_count'],
+        'topics': state['topics'],
+        'report': report_file,
+        'score': score_data,
+        'turns': _build_turns(state),
+    })
     text = '\n' + summary + export_note + '\n\n面试结束，感谢作答！'
     return {
         'messages': [AIMessage(content=text)],
@@ -595,6 +664,7 @@ def init_state(topics: list | None = None) -> InterviewState:
         'topic_round_count': 0,
         'round_count': 0,
         'decision': {},
+        'turns': [],
         'output': '',
         'finished': False,
         'score': {},
