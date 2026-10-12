@@ -111,3 +111,60 @@ def test_reset_checker_drops_cached_pipeline():
     agent.reset_checker()
 
     assert agent._checker is None
+
+
+# ---------- /upload 的拒绝路径（不需要 LLM，所以不打 live 标记） ----------
+
+
+def _upload_client():
+    from fastapi.testclient import TestClient
+
+    import api
+
+    return TestClient(api.fastapi_app)
+
+
+def test_upload_rejects_scanned_pdf_before_writing(tmp_path, monkeypatch):
+    """扫描版 PDF 必须在落盘前被拒。
+
+    load_and_chunk 对提不出文字的 PDF 只记一条 warning 就跳过，接口却照旧
+    返回「已保存 N 个片段」（N 还没算这个文件），用户要到提问检索不到时才
+    发现文件是空的。预校验把这种情况挪到接口层报错。
+    """
+    import api
+    from fpdf import FPDF
+
+    pdf = FPDF()
+    pdf.add_page()  # 空白页 = 没有可提取的文字
+
+    monkeypatch.setattr(api.app, "DATA_DIR", str(tmp_path))
+    resp = _upload_client().post("/upload", files={"file": ("scanned.pdf", bytes(pdf.output()))})
+
+    assert resp.status_code == 400
+    assert "没有提取到文字" in resp.json()["detail"]
+    assert list(tmp_path.iterdir()) == [], "被拒的文件不该落盘"
+
+
+def test_upload_rejects_empty_file(tmp_path, monkeypatch):
+    import api
+
+    monkeypatch.setattr(api.app, "DATA_DIR", str(tmp_path))
+    resp = _upload_client().post("/upload", files={"file": ("empty.txt", b"   \n  ")})
+
+    assert resp.status_code == 400
+    assert "没有提取到文字" in resp.json()["detail"]
+
+
+def test_upload_rejects_unsupported_extension(tmp_path, monkeypatch):
+    """返回 400 而不是 200 + {"error": ...}。
+
+    以前是 200，UI 的 resp.ok 判断走的是成功分支，于是弹出
+    「已保存 None（None 个片段）」。
+    """
+    import api
+
+    monkeypatch.setattr(api.app, "DATA_DIR", str(tmp_path))
+    resp = _upload_client().post("/upload", files={"file": ("resume.docx", b"x")})
+
+    assert resp.status_code == 400
+    assert "只支持" in resp.json()["detail"]

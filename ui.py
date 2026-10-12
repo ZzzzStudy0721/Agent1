@@ -75,7 +75,9 @@ if page == "💬 知识库问答":
                 data = resp.json()
                 st.success(f"已保存 {data.get('saved')}（{data.get('chunks')} 个片段）")
             else:
-                st.error("上传失败")
+                # 后端会说明具体原因（扫描版 PDF / 格式不支持 / 空文件），
+                # 只显示「上传失败」用户没法自救
+                st.error(f"上传失败：{resp.json().get('detail', '接口返回异常')}")
 
     if "qa_messages" not in st.session_state:
         st.session_state.qa_messages = []

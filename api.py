@@ -106,10 +106,16 @@ async def chat(req: ChatRequest) -> StreamingResponse:
 async def upload(file: UploadFile = File(...)) -> dict:
     """把 md/txt/pdf 文件保存进知识库，并重建索引。"""
     if not file.filename.endswith((".md", ".txt", ".pdf")):
-        return {"error": "only .md / .txt / .pdf files are supported"}
+        raise HTTPException(status_code=400, detail="只支持 .md / .txt / .pdf 文件")
+    content = await file.read()
+    # 先试着抽取一次文字。load_and_chunk 对提不出文字的 PDF 只记一条 warning
+    # 就跳过，接口照旧返回「已保存」，用户要到提问检索不到时才发现文件是空的。
+    try:
+        app.extract_text(content, file.filename)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     os.makedirs(app.DATA_DIR, exist_ok=True)
     path = os.path.join(app.DATA_DIR, os.path.basename(file.filename))
-    content = await file.read()
     with open(path, "wb") as f:
         f.write(content)
     # 让流程失效并重建向量库，这样新文档才能被检索到
