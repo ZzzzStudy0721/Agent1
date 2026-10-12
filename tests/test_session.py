@@ -126,13 +126,16 @@ def test_write_report_flags_zero_followups(tmp_path):
             {"round": 1, "action": "switch_topic", "topic": "T", "question": "Q1", "answer": "A1"},
         ],
     }
-    verdict = judge.JudgeVerdict(relevance=5, specificity=4, depth=4, reason="ok")
+    verdict = judge.JudgeVerdict(
+        relevance=5, specificity=4, depth=4, evidence="Q1", reason="ok"
+    )
     out = eval_session.write_report(
-        session, [(session["turns"][0], verdict)], out_path=str(tmp_path / "r.md")
+        session, [(session["turns"][0], verdict, True)], out_path=str(tmp_path / "r.md")
     )
     text = open(out, encoding="utf-8").read()
     assert "一次追问都没有" in text
     assert "决策分布" in text and "提问质量" in text and "Q1" in text
+    assert "证据可回查：1/1" in text
 
 
 def test_write_report_notes_healthy_followups(tmp_path):
@@ -145,15 +148,20 @@ def test_write_report_notes_healthy_followups(tmp_path):
             {"round": 2, "action": "switch_topic", "topic": "T2", "question": "Q2", "answer": "A2"},
         ],
     }
-    verdict = judge.JudgeVerdict(relevance=4, specificity=4, depth=3, reason="ok")
+    verdict = judge.JudgeVerdict(
+        relevance=4, specificity=4, depth=3, evidence="Q1", reason="ok"
+    )
     out = eval_session.write_report(
         session,
-        [(session["turns"][0], verdict), (session["turns"][1], verdict)],
+        [(session["turns"][0], verdict, True), (session["turns"][1], verdict, False)],
         out_path=str(tmp_path / "r2.md"),
     )
     text = open(out, encoding="utf-8").read()
     assert "一次追问都没有" not in text
     assert "追问占比 50.0%" in text
+    # 编造引文的那条必须在报告里被标出来，不能和可回查的混在一起
+    assert "证据可回查：1/2" in text
+    assert "❗未在原文找到" in text
 
 
 if __name__ == "__main__":

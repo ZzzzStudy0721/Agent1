@@ -20,16 +20,16 @@ import judge
 
 def test_judge_prompt_anchors():
     prompt = judge.JUDGE_PROMPT.format(topic="话题A：说明", history="无", question="测试问题")
-    for key in ("relevance", "specificity", "depth", "1=", "5="):
+    for key in ("relevance", "specificity", "depth", "evidence", "1=", "5="):
         assert key in prompt, f"missing rubric anchor {key!r}"
 
 
 def test_judge_verdict_bounds():
-    v = judge.JudgeVerdict(relevance=5, specificity=3, depth=1, reason="ok")
+    v = judge.JudgeVerdict(relevance=5, specificity=3, depth=1, evidence="原话", reason="ok")
     assert v.relevance == 5
     for bad in (0, 6):
         try:
-            judge.JudgeVerdict(relevance=bad, specificity=3, depth=3, reason="x")
+            judge.JudgeVerdict(relevance=bad, specificity=3, depth=3, evidence="原话", reason="x")
             raise AssertionError("score out of range accepted")
         except ValidationError:
             pass
@@ -37,8 +37,8 @@ def test_judge_verdict_bounds():
 
 def test_summarize_pass_rates():
     vs = [
-        judge.JudgeVerdict(relevance=5, specificity=4, depth=3, reason="a"),
-        judge.JudgeVerdict(relevance=2, specificity=3, depth=5, reason="b"),
+        judge.JudgeVerdict(relevance=5, specificity=4, depth=3, evidence="a", reason="a"),
+        judge.JudgeVerdict(relevance=2, specificity=3, depth=5, evidence="b", reason="b"),
     ]
     s = judge.summarize(vs)
     assert s["n"] == 2
@@ -48,8 +48,57 @@ def test_summarize_pass_rates():
     assert judge.summarize([]) == {"n": 0}
 
 
+# ---------- 证据锚点：分数之外的第二个可验证维度 ----------
+
+
+def _verdict(evidence: str) -> judge.JudgeVerdict:
+    return judge.JudgeVerdict(
+        evidence=evidence, relevance=4, specificity=4, depth=4, reason="理由"
+    )
+
+
+def test_evidence_grounded_when_quoted_from_the_transcript():
+    history = "面试官: 请介绍你的毕设。\n候选人: 我用了 YOLOv8n，帧率 35FPS。"
+    question = "请具体说明模型选型"
+
+    assert judge.evidence_is_grounded(
+        _verdict("我用了 YOLOv8n，帧率 35FPS。"), history, question
+    )
+
+
+def test_fabricated_evidence_is_caught():
+    """judge 编一段读起来像原文的引文时，这个检查必须抓出来。
+
+    否则 evidence 只是一个没人核对的多余字段。
+    """
+    history = "面试官: 请介绍你的毕设。\n候选人: 我用了 YOLOv8n，帧率 35FPS。"
+
+    assert not judge.evidence_is_grounded(
+        _verdict("候选人说他的模型精度达到 99.9%"), history, "请具体说明模型选型"
+    )
+
+
+def test_evidence_matching_tolerates_whitespace():
+    """引文里的换行/空格与原文不一致不该判为编造。"""
+    history = "面试官: 请介绍你的毕设。 候选人: 我用了 YOLOv8n。"
+
+    assert judge.evidence_is_grounded(_verdict("我用了\nYOLOv8n。"), history, "")
+
+
+def test_evidence_may_quote_the_question_itself():
+    """低分问题（空泛、跑题）的证据往往就是问题原文。"""
+    assert judge.evidence_is_grounded(
+        _verdict("说说你的亮点吧。"), "无", "说说你的亮点吧。"
+    )
+    assert not judge.evidence_is_grounded(_verdict(""), "无", "说说你的亮点吧。")
+
+
 if __name__ == "__main__":
     test_judge_prompt_anchors()
     test_judge_verdict_bounds()
     test_summarize_pass_rates()
+    test_evidence_grounded_when_quoted_from_the_transcript()
+    test_fabricated_evidence_is_caught()
+    test_evidence_matching_tolerates_whitespace()
+    test_evidence_may_quote_the_question_itself()
     print("\nEvaluation unit tests passed")

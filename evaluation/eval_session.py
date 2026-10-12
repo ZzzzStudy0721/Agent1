@@ -33,7 +33,7 @@ if sys.platform == "win32":
 
 import history  # noqa: E402
 
-from judge import judge_question, summarize  # noqa: E402
+from judge import evidence_is_grounded, judge_question, summarize  # noqa: E402
 
 EVAL_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -76,19 +76,20 @@ def _history_before(turns: list, idx: int) -> str:
 
 
 def evaluate(session: dict, llm=None) -> list:
-    """对全场每一轮的提问逐条打分，返回 [(轮次记录, JudgeVerdict)]。"""
+    """对全场每一轮的提问逐条打分，返回 [(轮次记录, JudgeVerdict, 证据是否可回查)]。"""
     turns = session.get("turns") or []
     scored = []
     for i, t in enumerate(turns):
         question = t.get("question") or ""
         if not question:
             continue
-        verdict = judge_question(
-            t.get("topic", ""), _history_before(turns, i), question, llm=llm
-        )
-        scored.append((t, verdict))
+        history = _history_before(turns, i)
+        verdict = judge_question(t.get("topic", ""), history, question, llm=llm)
+        grounded = evidence_is_grounded(verdict, history, question)
+        scored.append((t, verdict, grounded))
         print(f"[judge] 轮 {t.get('round', i + 1)} "
-              f"rel={verdict.relevance} spe={verdict.specificity} dep={verdict.depth}")
+              f"rel={verdict.relevance} spe={verdict.specificity} dep={verdict.depth}"
+              f" 证据{'可回查' if grounded else '未在原文找到'}")
     return scored
 
 
@@ -96,7 +97,8 @@ def write_report(session: dict, scored: list, out_path: str | None = None) -> st
     """把决策分布、质量汇总、轮次明细写成 Markdown 报告，返回文件路径。"""
     turns = session.get("turns") or []
     stats = decision_stats(turns)
-    summary = summarize([v for _, v in scored])
+    summary = summarize([v for _, v, _ in scored])
+    grounded_n = sum(1 for _, _, g in scored if g)
     n = len(turns) or 1
 
     lines = [
@@ -142,8 +144,15 @@ def write_report(session: dict, scored: list, out_path: str | None = None) -> st
             f"| {summary.get(f'{key}_pass', '—')} |"
         )
 
-    lines += ["", "## 轮次明细", ""]
-    for t, v in scored:
+    lines += [
+        "",
+        f"> 证据可回查：{grounded_n}/{len(scored)} 条打分的引文能在对话原文里原样找到。"
+        "分数没法核对，引文可以——编造的引文会在这里暴露。",
+        "",
+        "## 轮次明细",
+        "",
+    ]
+    for t, v, grounded in scored:
         lines.append(
             f"**轮 {t.get('round', '?')}** — {ACTION_LABELS.get(t.get('action'), '?')}"
             f"（话题：{t.get('topic', '')}）"
@@ -153,6 +162,7 @@ def write_report(session: dict, scored: list, out_path: str | None = None) -> st
         lines.append(f"- 问：{t.get('question', '')}")
         answer = (t.get("answer") or "").strip()
         lines.append(f"- 答：{answer or '（无回答）'}")
+        lines.append(f"- 证据（{'可回查' if grounded else '❗未在原文找到'}）：{v.evidence}")
         lines.append(f"- judge 理由：{v.reason}")
         lines.append("")
 

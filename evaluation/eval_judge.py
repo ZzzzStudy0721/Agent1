@@ -23,7 +23,7 @@ if sys.platform == "win32":
 import agent  # noqa: E402
 from langchain_core.messages import HumanMessage  # noqa: E402
 
-from judge import judge_question, summarize  # noqa: E402
+from judge import evidence_is_grounded, judge_question, summarize  # noqa: E402
 
 EVAL_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -169,9 +169,11 @@ def evaluate_scenario(name: str, answers: list) -> list:
         except Exception as e:
             print(f"[!] judge failed on round {i}: {e}")
             continue
-        results.append({**r, "verdict": v})
+        grounded = evidence_is_grounded(v, r["history"], r["question"])
+        results.append({**r, "verdict": v, "grounded": grounded})
         print(f"  [{i}/{len(rounds)}] rel={v.relevance} spe={v.specificity} "
-              f"dep={v.depth} ({time.perf_counter() - t0:.1f}s)")
+              f"dep={v.depth} 证据{'可回查' if grounded else '未在原文找到'} "
+              f"({time.perf_counter() - t0:.1f}s)")
     return results
 
 
@@ -184,25 +186,36 @@ def write_report(all_results: dict) -> None:
         "",
         "## 汇总",
         "",
-        "| 场景 | 提问数 | relevance 均分/通过率 | specificity 均分/通过率 | depth 均分/通过率 |",
-        "|---|---|---|---|---|",
+        "| 场景 | 提问数 | relevance 均分/通过率 | specificity 均分/通过率 | depth 均分/通过率 | 证据可回查 |",
+        "|---|---|---|---|---|---|",
     ]
     for name, results in all_results.items():
         s = summarize([r["verdict"] for r in results])
+        grounded = sum(1 for r in results if r.get("grounded"))
         lines.append(
             f"| {name} | {s.get('n', 0)} | {s.get('relevance_mean')}/{s.get('relevance_pass')} "
             f"| {s.get('specificity_mean')}/{s.get('specificity_pass')} "
-            f"| {s.get('depth_mean')}/{s.get('depth_pass')} |"
+            f"| {s.get('depth_mean')}/{s.get('depth_pass')} "
+            f"| {grounded}/{s.get('n', 0)} |"
         )
-    lines += ["", "## 明细", ""]
+    lines += [
+        "",
+        "「证据可回查」= 该条打分的 evidence 去掉空白后能在对话原文里原样找到。"
+        "编造的引文会在这里暴露，所以这一列是判断 judge 有没有在自圆其说的第一道检查。",
+        "",
+        "## 明细",
+        "",
+    ]
     for name, results in all_results.items():
         lines.append(f"### 场景 {name}")
         lines.append("")
         for i, r in enumerate(results, 1):
             v = r["verdict"]
+            mark = "✅ 引文可回查" if r.get("grounded") else "❌ 引文未在原文中找到"
             lines.append(
-                f"**Q{i}** rel={v.relevance} spe={v.specificity} dep={v.depth}\n\n"
-                f"- 话题：{r['topic']}\n- 问题：{r['question']}\n- 理由：{v.reason}"
+                f"**Q{i}** rel={v.relevance} spe={v.specificity} dep={v.depth}（{mark}）\n\n"
+                f"- 话题：{r['topic']}\n- 问题：{r['question']}\n"
+                f"- 证据：{v.evidence}\n- 理由：{v.reason}"
             )
         lines.append("")
     report_path = os.path.join(EVAL_DIR, "report_judge.md")
