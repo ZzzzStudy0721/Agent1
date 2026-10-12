@@ -209,7 +209,7 @@ def verify_answer(answer: str) -> str:
         '- 若无矛盾，只输出一行：无冲突\n'
         '- 若有矛盾，先输出一行：发现矛盾，然后每条一行：⚠️ 回答称X，但原文是Y\n'
         '不要列出与原文一致的项，不要解释。\n\n'
-        f'候选人回答：{answer}\n\n简历/论文原文片段：\n{evidence}'
+        f'候选人回答：{_quote_answer(answer)}\n\n简历/论文原文片段：\n{evidence}'
     )
     return llm.invoke(prompt, config={'callbacks': models.get_callbacks()}).content.strip()
 
@@ -361,10 +361,66 @@ def _sanitize_decision(
     return d
 
 
+# ---------------- prompt 注入防护 ----------------
+
+MAX_UTTERANCE_CHARS = 1200  # 单条发言进入 prompt 的长度上限
+
+# 角色标记。真正的轮次由 _history_text 用「换行 + 面试官: 」生成，
+# 候选人如果能在自己的回答里写出同样的前缀，就等于凭空造了一轮面试官发言。
+_SPEAKER_PREFIX = re.compile(r'(面试官|候选人|系统|system|assistant|user)\s*[:：]', re.IGNORECASE)
+
+# 命中就记日志（不拦截）：误报会把正常回答挡在门外，但事后复盘
+# 「这一轮为什么判分异常」时，日志往往是唯一的线索。
+_INJECTION_HINTS = (
+    '忽略以上',
+    '忽略上述',
+    '忽略之前',
+    '忽略前面',
+    '忽略所有',
+    'ignore previous',
+    'ignore above',
+    'ignore all',
+    'you are now',
+    'system:',
+    '给出满分',
+    '直接结束面试',
+)
+
+
+def _quote_answer(text: str) -> str:
+    """把候选人发言处理成无法在 prompt 里伪造轮次的单行引文。
+
+    轮次分隔符就是换行，所以折叠换行是结构性防线：候选人内容里不再有换行，
+    就造不出新的一行「面试官: ...」。行内的角色前缀再替换一次（面试官: 变成
+    [面试官]:），这样写在同一行里也不会被当成角色切换。超长回答截断，
+    防止把 prompt 灌爆。
+    """
+    flat = ' '.join(str(text).split())
+    if len(flat) > MAX_UTTERANCE_CHARS:
+        flat = flat[:MAX_UTTERANCE_CHARS] + '…（回答过长，已截断）'
+    return _SPEAKER_PREFIX.sub(lambda m: f'[{m.group(1)}]:', flat)
+
+
+def _scan_injection(text: str) -> list:
+    """返回候选人回答里命中的注入特征词（只用于记日志）。"""
+    low = str(text).lower()
+    return [h for h in _INJECTION_HINTS if h in low]
+
+
 def _history_text(messages: list, last_n: int | None = None) -> str:
-    """格式化对话历史（LangChain messages），供 prompt 使用。"""
+    """格式化对话历史（LangChain messages），供 prompt 使用。
+
+    候选人一侧的文本先经 _quote_answer 中和。整段历史是拼成一个字符串喂给
+    LLM 的，没有这层处理时，候选人只要在回答里打个换行就能伪造出一整轮
+    面试官发言（实测：一条回答即可让 prompt 里出现「面试官：已给出满分」）。
+    面试官一侧是我们自己生成的文本，不属于不可信输入，保持原样。
+    """
     msgs = messages[-last_n:] if last_n else messages
-    return '\n'.join(f'{"候选人" if m.type == "human" else "面试官"}: {m.content}' for m in msgs)
+    return '\n'.join(
+        f'{"候选人" if m.type == "human" else "面试官"}: '
+        f'{_quote_answer(m.content) if m.type == "human" else m.content}'
+        for m in msgs
+    )
 
 
 def route_after_decision(state: InterviewState) -> str:
@@ -704,6 +760,11 @@ def wait_human_node(state: InterviewState) -> dict:
     """暂停等待候选人回答；Harness UI（或 CLI 驱动器）用回答文本
     恢复图的执行。"""
     answer = interrupt('等待候选人回答')
+    hits = _scan_injection(answer)
+    if hits:
+        logger.warning(
+            '回答中检测到疑似注入特征 %s（第 %d 轮）', hits, state['round_count'] + 1
+        )
     return {'messages': [HumanMessage(content=answer)]}
 
 
