@@ -23,6 +23,7 @@ reports/
 面试话术.md
 面试问答手册.md
 读代码进度.md
+优化规划.md
 
 # langgraph dev local state (threads/checkpoints)
 .langgraph_api/
