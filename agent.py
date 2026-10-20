@@ -42,6 +42,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import Command, interrupt
+import memory
 import models
 from pydantic import BaseModel, Field
 import retrieval
@@ -138,6 +139,7 @@ class InterviewState(TypedDict):
     output: Annotated[str, operator.add]  # 本轮新增的文本
     finished: bool
     score: dict  # 复盘的 InterviewScore.model_dump()，未结束/评分失败时为空
+    memory_lines: list  # 开场检索到的跨会话记忆（memory.recall 的返回值），供决策节点读
 
 
 @tool
@@ -318,6 +320,15 @@ def prepare_topics(n: int = 8) -> list:
     return DEFAULT_TOPICS[:n]
 
 
+def _memory_query() -> str:
+    """记忆检索的 query：目标岗位 + 简历开头 800 字。
+
+    简历决定这场面试问什么，用它能捞到同一话题下的历史弱项；简历为空
+    （直接跑 python agent.py、data/ 是空的）时退化为只按岗位检索。
+    """
+    return f'{DEFAULT_JOB}\n{load_resume(max_chars=800)}'
+
+
 # ---------------- 决策路由辅助函数（纯函数，可单元测试） ----------------
 
 
@@ -441,15 +452,17 @@ def route_start(state: InterviewState) -> str:
 # ---------------- 图节点 ----------------
 
 
-def decision_node(state: InterviewState) -> dict:
-    """决定面试官的下一步动作（followup / switch_topic / end）。"""
+def _decision_prompt(state: InterviewState, memory_block: str = '') -> str:
+    """构造决策 prompt。
+
+    memory_block 为空串时（还没有任何记忆）输出与加记忆之前逐字相同，
+    这条由 tests/test_memory.py 守住 —— 记忆是可关闭的特性，不能改默认行为。
+    """
     topics = state['topics']
     covered = state['covered_topics']
-    llm = models.get_chat_model(temperature=0).with_structured_output(
-        Decision, method=models.STRUCTURED_METHOD
-    )
     topic_list = '\n'.join(f'{i}. {t}' for i, t in enumerate(topics, 1))
-    prompt = (
+    mem = f'{memory_block}\n\n' if memory_block else ''
+    return (
         '你是面试导演，决定面试官下一步动作。\n'
         '动作选项：\n'
         '- followup：候选人刚回答的点值得深挖（回答过短、缺量化数据、回避核心、'
@@ -466,9 +479,23 @@ def decision_node(state: InterviewState) -> dict:
         '2. 同一话题最多追问 3 轮，之后必须换话题\n'
         '3. 优先挑选未覆盖的话题；topic_index 用清单里的编号\n'
         '4. 话题已基本覆盖时选 end\n\n'
+        f'{mem}'
         f'对话历史：\n{_history_text(state["messages"])}\n\n'
         '现在决定下一步。'
     )
+
+
+def decision_node(state: InterviewState) -> dict:
+    """决定面试官的下一步动作（followup / switch_topic / end）。"""
+    topics = state['topics']
+    covered = state['covered_topics']
+    llm = models.get_chat_model(temperature=0).with_structured_output(
+        Decision, method=models.STRUCTURED_METHOD
+    )
+    # 记忆在开场（prepare_node）就检索好存进 state 了，这里不重复检索
+    current = state['topics'][state['current_topic'] - 1] if state['current_topic'] else ''
+    memory_block = memory.format_block(state.get('memory_lines') or [], topic=current)
+    prompt = _decision_prompt(state, memory_block)
     try:
         d = llm.invoke(prompt, config={'callbacks': models.get_callbacks()})
         if not isinstance(d, Decision):
@@ -669,6 +696,7 @@ def wrap_node(state: InterviewState) -> dict:
         })
     # 全场轮次明细落盘：真实跑一场不该只留下分数，每轮的决策（追问还是切题）、
     # 话题走向和问答原文才是评估面试官表现、复现问题的依据。
+    turns = _build_turns(state)
     save_session({
         'stamp': stamp,
         'time': time.strftime('%Y-%m-%d %H:%M'),
@@ -677,8 +705,12 @@ def wrap_node(state: InterviewState) -> dict:
         'topics': state['topics'],
         'report': report_file,
         'score': score_data,
-        'turns': _build_turns(state),
+        'turns': turns,
     })
+    # 跨会话记忆：把本场的话题级强弱项写给下一场。
+    # 只影响「下一场问什么」，不参与上面的评分 —— 把记忆喂进评分 prompt
+    # 会让上一场的低分带进下一场，几场下来分数只会单调下滑。
+    memory.remember(turns, DEFAULT_JOB, stamp)
     text = '\n' + summary + export_note + '\n\n面试结束，感谢作答！'
     return {
         'messages': [AIMessage(content=text)],
@@ -748,6 +780,11 @@ def prepare_node(state: InterviewState) -> dict:
     if not state.get('topics'):
         updates['topics'] = prepare_topics()
         logger.info('topic anchors ready: %d', len(updates['topics']))
+    # 跨会话记忆只在这里检索一次：本场话题在开场就固定了，逐轮重复检索
+    # 等于反复捞同一批数据，白付 embedding 开销。结果存进 state 供决策节点读。
+    if state.get('memory_lines') is None:
+        updates['memory_lines'] = memory.recall(DEFAULT_JOB, _memory_query())
+        logger.info('memory context ready: %d entries', len(updates['memory_lines']))
     return updates
 
 

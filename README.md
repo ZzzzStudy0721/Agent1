@@ -16,6 +16,7 @@
 - **Langfuse 追踪**：配置 key 后所有 LLM 调用自动上报 trace（token 成本、延迟）；未配置零开销
 - **对话质量评估（LLM-as-judge）**：三维 rubric（相关性/具体性/深挖引导力）1-5 分带锚点，judge 与生成端异源防偏袒；每条打分必须附一段**逐字引用的对话原文**作为证据锚点，报告会把它拿回原文里程序化回查（编造的引文会被标出来）——分数没法核对，引文可以；决策路由用人工标注比对算准确率；judge 自身有人工抽样一致性验证
 - **会话落盘 + 单场评估**：每场面试结束自动把逐轮明细（决策动作、话题、问答原文）存到 `reports/sessions/`；`evaluation/eval_session.py` 可对任意一场真实面试逐轮跑 judge 并出报告。报告先看**决策分布**——追问占比为 0 意味着决策路由没在工作（曾因 structured output 静默失败整场零追问，只有这个指标能看出来）
+- **跨会话记忆**：每场结束后按话题聚合出强弱项（追问撞到 3 轮护栏记弱项、一次问过记强项），复用 `bge-small-zh` + Chroma 独立 collection（`interview_memory`）并按岗位分区。下一场开场检索一次、注入出题与决策 prompt，同话题只保留最近一条（强项自动覆盖旧弱项）。抽取走规则不调 LLM，每场零额外成本；记忆层任何异常都降级为空记忆，不影响面试
 - **引用溯源 + 无出处拒答**：检索层向量相似度门限（0.2）硬约束，搜不到相关内容直接拒答，LLM 无编造空间
 - **LangGraph Harness 调试**：`langgraph dev` 一条命令起本地服务 + 网页调试 UI（无需自研前端），图内 `interrupt()` 驱动多轮对话、平台按 thread 托管状态，每轮的 state / 决策路由 / 消息流都可在 UI 里逐步回放
 - **自由对话式面试官**：无固定题单，面试官即兴提问 + 深入追问，最接近真人面试
@@ -166,6 +167,7 @@ pytest tests/ -m "not live"       # 只跑不依赖 API key 的纯逻辑测试
 python tests/eval_retrieval.py    # 四模式消融评估（单独跑）
 python evaluation/eval_judge.py   # 对话质量评估：三场景面试 + LLM-as-judge 跑分（单独跑）
 python evaluation/eval_session.py # 单场真实面试评估：读落盘的会话明细 + judge 跑分（单独跑）
+python memory.py                  # 回填历史会话为记忆条目（冷启动跑一次，重复跑会跳过已回填场次）
 ```
 
 CI：`.github/workflows/tests.yml`，push 后 GitHub Actions 自动跑（无 key 跑纯逻辑套件，配 `DEEPSEEK_API_KEY` secret 后连 live 测试一起跑）。
@@ -175,7 +177,8 @@ CI：`.github/workflows/tests.yml`，push 后 GitHub Actions 自动跑（无 key
 ```
 ├── app.py            # RAG 问答：加载→切分→向量化→混合检索→重排→拒答→生成
 ├── retrieval.py      # BM25 索引、RRF 融合、CrossEncoder 重排
-├── agent.py          # LangGraph 面试状态机 + LLM 决策路由 + 话题锚点 + 证据核实 + Tool
+├── agent.py            # LangGraph 面试状态机 + LLM 决策路由 + 话题锚点 + 证据核实 + Tool
+memory.py         # 跨会话记忆：话题级强弱项抽取、写入、按岗位检索（复用 Chroma）
 ├── langgraph_app.py  # Harness 入口：暴露打好的循环图给 langgraph dev
 ├── langgraph.json    # LangGraph CLI 配置（graphs / env）
 ├── dev.bat           # Windows 一键启动 Harness（含 PYTHONUTF8）
@@ -194,6 +197,7 @@ CI：`.github/workflows/tests.yml`，push 后 GitHub Actions 自动跑（无 key
 
 - **为什么模型层用 DeepSeek**：RAG 架构与模型解耦，模型层可插拔；DeepSeek 是成本/可用性决策，切换其他模型只需改配置（实测 DeepSeek + OpenAI 兼容端点）。
 - **为什么自由对话用状态机实现而非纯 LLM 对话**：纯自由对话会跑偏（话题漂移、忘记面试目的、迟迟不结束）；状态机 + LLM 决策路由让对话自由但有边界——话题锚点限定出题范围，轮数与覆盖率护栏强制收尾，每轮决策结构化、可解释。
+- **为什么跨会话记忆不注入评分 prompt**：记忆只影响「下一场问什么」，不参与复盘打分。把「上次这个话题答得差」喂给评分模型，上一场的低分会带进下一场，练习越多分数越单调下滑——记忆会变成自我实现的预言。
 - **拒答门限为什么用向量相似度而非重排分数**：英文预训练的重排模型对中文口语问法打分不稳定（实测相关问法低至 0.019 与无关问法 0.028 无法区分）；中文 embedding 的相似度信号实测相关 0.283~0.656 vs 无关 0.011~0.127，可稳定分离。
 
 v1 是反馈式循环：固定题单 + 每答必点评，点评占据主导、提问机械推进，不像真实面试；v2 把点评整体挪到 wrap 环节，中间过程变成面试官主导的连续追问。
