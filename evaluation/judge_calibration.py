@@ -101,12 +101,18 @@ def agreement_stats(human: list[int], judge: list[int]) -> dict:
 
 
 def summarize_calibration(labels: dict) -> dict:
-    """按维度汇总人工标注与 judge 的一致性，外加把三维展平后的总体结果。"""
+    """按维度汇总人工标注与 judge 的一致性，外加把三维展平后的总体结果。
+
+    标记为 training 的条目是练习样本，不计入一致性——否则「边看解释边标」
+    会和「独立标」混在一起，把 kappa 抬高。
+    """
     out = {}
     flat_human, flat_judge = [], []
     for dim in DIMENSIONS:
         human, judge = [], []
         for item in labels.values():
+            if item.get("training"):
+                continue
             h = item.get("human") or {}
             j = item.get("judge") or {}
             if dim in h and dim in j:
@@ -126,6 +132,8 @@ def disagreements(labels: dict, threshold: int = 2) -> list:
     """找出人工与 judge 差值 >= threshold 的条目，供逐条回看。"""
     rows = []
     for key, item in labels.items():
+        if item.get("training"):
+            continue
         for dim in DIMENSIONS:
             h = (item.get("human") or {}).get(dim)
             j = (item.get("judge") or {}).get(dim)
@@ -169,6 +177,14 @@ def load_session(path: str | None) -> dict:
             "reports/sessions/ 下没有会话文件。先跑一场面试，结束时会自动落盘。"
         )
     return sessions[-1]
+
+
+def mark_training(labels: dict, training_rounds: int) -> None:
+    """给已存在的条目补打训练标记（轮次 <= training_rounds）。"""
+    for item in labels.values():
+        round_no = item.get("round")
+        if round_no is not None and round_no <= training_rounds:
+            item["training"] = True
 
 
 def load_labels() -> dict:
@@ -227,10 +243,12 @@ def annotate(
     labels: dict,
     input_fn: Callable[[str], str] = input,
     judge_fn: Callable = judge_question,
+    training_rounds: int = 0,
 ) -> dict:
     """逐条交互标注；返回更新后的 labels（原地更新）。
 
     盲标：先让人打分，提交后才调用 judge 并显示分数。
+    training_rounds > 0 时，轮次 <= 该值的条目记为训练样本，不计入 kappa。
     """
     turns = session.get("turns") or []
     session_file = session.get("file", "?")
@@ -285,6 +303,7 @@ def annotate(
             "topic": topic,
             "question": question,
             "action": turn.get("action"),
+            "training": turn.get("round", i + 1) <= training_rounds,
             "human": human,
             "judge": {
                 "relevance": verdict.relevance,
@@ -307,11 +326,14 @@ def write_report(session: dict, labels: dict, out_path: str = REPORT_PATH) -> st
     """把一致性统计和分歧明细写成 Markdown 报告。"""
     stats = summarize_calibration(labels)
     rows = disagreements(labels)
+    training_n = sum(1 for item in labels.values() if item.get("training"))
+    scored_n = len(labels) - training_n
 
     lines = [
         "# judge 与人工标注一致性校准",
         "",
-        f"> 会话：{session.get('file', '?')}；标注条数：{len(labels)}；"
+        f"> 会话：{session.get('file', '?')}；标注条数：{len(labels)}"
+        f"（训练 {training_n} 条不计入，计入 kappa {scored_n} 条）；"
         f"生成时间：{time.strftime('%Y-%m-%d %H:%M')}",
         "",
         "## 汇总",
@@ -353,22 +375,46 @@ def write_report(session: dict, labels: dict, out_path: str = REPORT_PATH) -> st
     return out_path
 
 
+def parse_args(argv: list) -> tuple:
+    """解析 `[session.json] [--training N]`，返回 (path, training_rounds)。"""
+    path = None
+    training = 0
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--training":
+            if i + 1 >= len(argv):
+                raise SystemExit("--training 后面要跟轮次数，例如 --training 5")
+            training = int(argv[i + 1])
+            i += 2
+        else:
+            path = argv[i]
+            i += 1
+    return path, training
+
+
 def main():
-    path = sys.argv[1] if len(sys.argv) > 1 else None
+    path, training_rounds = parse_args(sys.argv[1:])
     session = load_session(path)
     turns = session.get("turns") or []
     if not turns:
         raise SystemExit(f"{session.get('file', path)} 里没有轮次数据")
 
     labels = load_labels()
+    mark_training(labels, training_rounds)
     remaining = len([t for i, t in enumerate(turns) if str(t.get("round", i + 1)) not in labels])
     print(f"[i] 会话 {session.get('file')}：共 {len(turns)} 轮，待标 {remaining} 条")
+    if training_rounds:
+        print(f"    轮次 1-{training_rounds} 记为训练样本，不计入一致性")
     if remaining:
         print("    输入 1-5 打分；q 保存并退出；s 跳过本条。\n")
 
-    labels = annotate(session, labels)
+    labels = annotate(session, labels, training_rounds=training_rounds)
+    scored_n = sum(1 for item in labels.values() if not item.get("training"))
     if not labels:
         print("没有已标注的条目，不生成报告。")
+        return
+    if scored_n == 0:
+        print("目前只有训练样本，还不能计算一致性。继续标后面的轮次。")
         return
 
     out = write_report(session, labels)

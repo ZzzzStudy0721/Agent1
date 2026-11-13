@@ -16,6 +16,10 @@ data/
 # Generated interview reports (personal content)
 reports/
 
+# Local judge calibration labels (contain verbatim interview transcript)
+evaluation/human_labels.json
+evaluation/session_report_*.md
+
 # Streamlit
 .streamlit/secrets.toml
 

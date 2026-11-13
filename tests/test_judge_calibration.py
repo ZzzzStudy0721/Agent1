@@ -121,6 +121,45 @@ def test_disagreements_only_reports_gaps_at_or_above_threshold():
     assert rows[0]["human"] == 5 and rows[0]["judge"] == 2
 
 
+def test_summarize_excludes_training_samples():
+    """训练样本是边看解释边标的，混进 kappa 会把一致性人为抬高。"""
+    labels = {
+        "1": {
+            "training": True,
+            "human": {"relevance": 5, "specificity": 5, "depth": 5},
+            "judge": {"relevance": 5, "specificity": 5, "depth": 5},
+        },
+        "2": {
+            "human": {"relevance": 3, "specificity": 3, "depth": 3},
+            "judge": {"relevance": 3, "specificity": 3, "depth": 3},
+        },
+    }
+    s = jc.summarize_calibration(labels)
+    assert s["relevance"]["n"] == 1          # 只有轮 2 计入
+    assert s["overall"]["n"] == 3
+
+
+def test_disagreements_excludes_training_samples():
+    labels = {
+        "1": {
+            "training": True,
+            "human": {"relevance": 5, "specificity": 5, "depth": 5},
+            "judge": {"relevance": 1, "specificity": 5, "depth": 5},
+        }
+    }
+    assert jc.disagreements(labels) == []
+
+
+def test_mark_training_backfills_existing_labels():
+    labels = {
+        "1": {"round": 1, "human": {}, "judge": {}},
+        "6": {"round": 6, "human": {}, "judge": {}},
+    }
+    jc.mark_training(labels, 5)
+    assert labels["1"].get("training") is True
+    assert "training" not in labels["6"]
+
+
 def test_verdict_thresholds():
     assert "高度一致" in jc.verdict_for(0.85)
     assert "中等一致" in jc.verdict_for(0.7)
@@ -216,6 +255,32 @@ def test_annotate_skips_already_labelled_turns(monkeypatch):
     )
     assert called == ["q2"]           # 只对新的一轮调 judge
     assert set(labels) == {"1", "2"}
+
+
+def test_annotate_marks_training_rounds(monkeypatch):
+    monkeypatch.setattr(jc, "save_labels", lambda *a, **k: None)
+    session = {
+        "file": "fake.json",
+        "turns": [
+            {"round": 1, "topic": "t", "question": "q1", "answer": "a"},
+            {"round": 2, "topic": "t", "question": "q2", "answer": "a"},
+        ],
+    }
+    labels = jc.annotate(
+        session,
+        {},
+        input_fn=_ScriptedInput(["5", "5", "5", "4", "4", "4"]),
+        judge_fn=_fake_judge({"scores": [5, 5, 5]}),
+        training_rounds=1,
+    )
+    assert labels["1"]["training"] is True
+    assert labels["2"]["training"] is False
+
+
+def test_parse_args_accepts_path_and_training():
+    assert jc.parse_args([]) == (None, 0)
+    assert jc.parse_args(["s.json", "--training", "5"]) == ("s.json", 5)
+    assert jc.parse_args(["--training", "5"]) == (None, 5)
 
 
 def test_annotate_quit_saves_and_stops(monkeypatch):
