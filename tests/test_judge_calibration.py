@@ -60,6 +60,18 @@ def test_kappa_rejects_empty():
 # ---------- 一致率 ----------
 
 
+def test_agreement_stats_flags_zero_variance():
+    """双方全打同一个分时，kappa 没有定义，必须标成退化而不是报 1.0。"""
+    s = jc.agreement_stats([5, 5, 5], [5, 5, 5])
+    assert s["exact"] == 1.0
+    assert s["degenerate"] is True
+
+
+def test_agreement_stats_not_degenerate_when_scores_vary():
+    s = jc.agreement_stats([5, 5, 4], [5, 5, 5])
+    assert s["degenerate"] is False
+
+
 def test_agreement_stats_counts_exact_and_within_one():
     s = jc.agreement_stats([5, 3, 1, 4], [5, 4, 3, 4])
     assert s["n"] == 4

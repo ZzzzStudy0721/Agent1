@@ -85,6 +85,15 @@ def quadratic_weighted_kappa(
     return (po - pe) / (1 - pe)
 
 
+def _is_degenerate(human: list[int], judge: list[int]) -> bool:
+    """双方都只给出同一个分数时，kappa 的期望一致度等于 1，公式没有定义。
+
+    典型场景是整批评测样本质量都很高，两个人全打 5 分。此时算出来的
+    1.0 或 0.0 都不代表一致性，必须标成 N/A，否则会被当成真结论。
+    """
+    return len(set(human)) == 1 and len(set(judge)) == 1
+
+
 def agreement_stats(human: list[int], judge: list[int]) -> dict:
     """一个维度的一致率统计：完全一致、±1 容差一致、二次加权 kappa。"""
     n = len(human)
@@ -97,6 +106,7 @@ def agreement_stats(human: list[int], judge: list[int]) -> dict:
         "exact": round(exact, 3),
         "within1": round(within1, 3),
         "kappa": round(quadratic_weighted_kappa(human, judge), 3),
+        "degenerate": _is_degenerate(human, judge),
     }
 
 
@@ -346,15 +356,25 @@ def write_report(session: dict, labels: dict, out_path: str = REPORT_PATH) -> st
         if not s:
             continue
         label = "总体（三维展平）" if key == "overall" else DIM_LABELS[key]
+        kappa_text = "N/A（无方差）" if s.get("degenerate") else f"{s['kappa']:.3f}"
+        conclusion = (
+            "样本无方差，kappa 不可解读"
+            if s.get("degenerate")
+            else verdict_for(s["kappa"])
+        )
         lines.append(
             f"| {label} | {s['n']} | {s['exact']:.1%} | {s['within1']:.1%} "
-            f"| {s['kappa']:.3f} | {verdict_for(s['kappa'])} |"
+            f"| {kappa_text} | {conclusion} |"
         )
 
     lines += [
         "",
         "判定标准：kappa ≥ 0.8 高度一致；0.6–0.8 中等；< 0.6 需重写 rubric 锚点。"
         "标注采用盲标——人工先打分、提交后才显示 judge 分数，避免锚定偏差。",
+        "",
+        "> ⚠️ **kappa 在样本缺少方差时会失效**（prevalence paradox）：当双方几乎"
+        "全给同一个分数，随机期望一致度趋近 1，分母趋近 0，微小分歧会把 kappa "
+        "压成负数。此时应以「完全一致率」为主、kappa 标 N/A，并补充低分样本。",
         "",
         "## 分歧明细（差值 ≥ 2 分）",
         "",
@@ -422,7 +442,11 @@ def main():
     print("\n=== 一致性结果 ===")
     for key, s in stats.items():
         label = "总体" if key == "overall" else DIM_LABELS[key]
-        print(f"  {label}: 完全一致 {s['exact']:.1%} | ±1 {s['within1']:.1%} | kappa {s['kappa']:.3f}")
+        kappa_text = "N/A（无方差）" if s.get("degenerate") else f"{s['kappa']:.3f}"
+        print(
+            f"  {label}: 完全一致 {s['exact']:.1%} | ±1 {s['within1']:.1%} "
+            f"| kappa {kappa_text}"
+        )
     print(f"\n[i] 报告已写入 {out}")
 
 
