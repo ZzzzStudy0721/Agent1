@@ -587,18 +587,21 @@ def interviewer_node(state: InterviewState) -> dict:
 def _build_turns(state: InterviewState) -> list:
     """把轮次记录与候选人的回答配对，供落盘和离线评估使用。
 
-    每轮的决策/提问由 interviewer_node 在提问时写入 turns，回答要到下一轮
-    才作为 human message 进入状态，所以在这里按消息顺序配对：面试官的 AI
-    消息是提问，紧随其后的候选人消息才算这一问的回答。
+    实际时序是：问候语 → 回答 → 提问 → 回答 → 提问 …… 第 i 个问题是
+    在听完第 i 个回答之后才生成的，所以它的回答是紧随其后的那条 human
+    消息，而不是它之前那条。
 
-    按数量截取会错位，因为不对应问题的消息两端都可能有：Harness 下候选人
-    可以不经过问候语直接发一条消息开跑（开头多一条），结束那轮的候选人
-    输入也没有对应的问题（末尾多一条）。
+    开场问候不属于 turns 里的任何一轮，却在消息流里占着一个 ai 槽位。
+    不跳过它，每个问题就会配上它之前而非之后的回答，整体错位一轮——
+    表现为「面试官引用了候选人还没说过的话」，实际是落盘配错了轮次。
     """
     turns = list(state.get('turns') or [])
+    messages = state['messages']
+    if messages and messages[0].type == 'ai' and messages[0].content == GREETING:
+        messages = messages[1:]
     answers = []
     awaiting = False  # 上一条消息是否为面试官的提问
-    for m in state['messages']:
+    for m in messages:
         if m.type == 'ai':
             awaiting = True
         elif m.type == 'human':

@@ -385,9 +385,49 @@ def test_session_dump_records_every_turn(monkeypatch, tmp_path):
     assert [t["action"] for t in turns] == ["switch_topic", "followup"]
     assert [t["question"] for t in turns] == ["追问：请补充量化数据。"] * 2
     assert turns[0]["topic"] == TOPICS[0]
-    # 回答按消息顺序配对，不能把结束那轮的输入错配到第一轮
-    assert turns[0]["answer"] == "我是应届生，毕设做车辆检测。"
-    assert turns[1]["answer"] == "用了 YOLOv8n，35FPS。"
+    # 回答配的是问题之后收到的输入：第 1 个问题是在听完开场回答后才生成的，
+    # 所以它的回答是第二条输入，而不是开场那条。
+    assert turns[0]["answer"] == "用了 YOLOv8n，35FPS。"
+    assert turns[1]["answer"] == "还需要时间准备。"
+
+
+def _msg(kind: str, content: str):
+    return SimpleNamespace(type=kind, content=content)
+
+
+def test_build_turns_pairs_each_question_with_the_answer_that_follows():
+    """回归：开场问候占掉一个 ai 槽位，问题必须配它之后的回答。
+
+    错位一轮的典型症状是面试官「引用」候选人还没说过的内容——
+    实际上是落盘把上一轮的回答配给了下一轮的问题。
+    """
+    messages = [
+        _msg("ai", agent.GREETING),
+        _msg("human", "开场自我介绍"),
+        _msg("ai", "问题1"),
+        _msg("human", "回答1"),
+        _msg("ai", "问题2"),
+        _msg("human", "回答2"),
+    ]
+    turns = [{"round": 1, "question": "问题1"}, {"round": 2, "question": "问题2"}]
+
+    out = agent._build_turns({"messages": messages, "turns": turns})  # type: ignore[arg-type]
+
+    assert [t["answer"] for t in out] == ["回答1", "回答2"]
+
+
+def test_build_turns_without_greeting_keeps_pairing():
+    """Harness 直接发消息开跑（没有问候语）时，配对不应被跳过逻辑影响。"""
+    messages = [
+        _msg("human", "直接开跑"),
+        _msg("ai", "问题1"),
+        _msg("human", "回答1"),
+    ]
+    turns = [{"round": 1, "question": "问题1"}]
+
+    out = agent._build_turns({"messages": messages, "turns": turns})  # type: ignore[arg-type]
+
+    assert out[0]["answer"] == "回答1"
 
 
 def test_turns_accumulate_across_rounds(monkeypatch, tmp_path):
