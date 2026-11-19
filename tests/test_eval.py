@@ -24,6 +24,17 @@ def test_judge_prompt_anchors():
         assert key in prompt, f"missing rubric anchor {key!r}"
 
 
+def test_judge_prompt_keeps_dimensions_independent():
+    """校准发现 judge 曾把「跑题」重复扣在具体性上。
+
+    具体性只问字面指向是否明确；跑题归相关性、只能答是/否归深挖力。
+    prompt 里必须写死这条边界，否则同一缺点会被扣两次。
+    """
+    prompt = judge.JUDGE_PROMPT.format(topic="话题A：说明", history="无", question="测试问题")
+    assert "互相独立" in prompt
+    assert "不要因为问题跑题、重复、或只能答是/否而压低这一维" in prompt
+
+
 def test_judge_verdict_bounds():
     v = judge.JudgeVerdict(relevance=5, specificity=3, depth=1, evidence="原话", reason="ok")
     assert v.relevance == 5
@@ -95,6 +106,7 @@ def test_evidence_may_quote_the_question_itself():
 
 if __name__ == "__main__":
     test_judge_prompt_anchors()
+    test_judge_prompt_keeps_dimensions_independent()
     test_judge_verdict_bounds()
     test_summarize_pass_rates()
     test_evidence_grounded_when_quoted_from_the_transcript()

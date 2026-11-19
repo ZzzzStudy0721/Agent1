@@ -100,12 +100,14 @@ def write_calibration(results: list) -> None:
         "",
         "## Judge 校准（负面对照样本）",
         "",
-        "| 样本 | 失败模式 | relevance | specificity | depth | 是否被压到 ≤3 |",
+        "| 样本 | 失败模式 | relevance | specificity | depth | 相关性+深挖 ≤3 |",
         "|---|---|---|---|---|---|",
     ]
     ok = 0
     for label, question, v in results:
-        low = v.relevance <= 3 and v.specificity <= 3 and v.depth <= 3
+        # 具体性不参与判定：跑题问题的字面指向也可能很明确（「今天天气怎么样」
+        # 候选人立刻知道答什么）。维度正交后，具体性不该被相关性连坐。
+        low = v.relevance <= 3 and v.depth <= 3
         if low:
             ok += 1
         lines.append(
@@ -114,8 +116,9 @@ def write_calibration(results: list) -> None:
         )
     lines += [
         "",
-        f"校准结论：{ok}/{len(results)} 个负面样本被正确压到低分段。"
-        "若大量负面样本拿高分，说明 judge 宽松失效，rubric 需要收紧锚点。",
+        f"校准结论：{ok}/{len(results)} 个负面样本的相关性与深挖力被压到低分段。"
+        "若大量负面样本在这两维拿高分，说明 judge 宽松失效，rubric 需要收紧锚点。"
+        "「重复原问」在无上文语境下无法体现重复，这一条需要带上下文才能触发。",
         "",
     ]
     report_path = os.path.join(EVAL_DIR, "report_judge.md")
