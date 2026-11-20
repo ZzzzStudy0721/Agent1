@@ -187,7 +187,7 @@ def evaluate_scenario(name: str, answers: list) -> tuple:
     return results, actions
 
 
-def write_report(all_results: dict, all_actions: dict) -> None:
+def write_report(all_results: dict, all_actions: dict, all_rounds: dict | None = None) -> None:
     """写出 markdown 报告 + 一份决策路由标注模板。"""
     rates = {name: route_metrics.route_rates(acts) for name, acts in all_actions.items()}
     verdict = route_metrics.sensitivity_verdict(rates)
@@ -220,6 +220,38 @@ def write_report(all_results: dict, all_actions: dict) -> None:
         lines.append("- ❌ 未通过")
         for failure in verdict["failures"]:
             lines.append(f"  - {failure}")
+
+    # 追问饱和率：全局追问率被「每话题最多追 3 轮」锁死在 75% 上限，
+    # 回答质量的差别压不过去。饱和率问的是「有多少话题被问到没得问」，
+    # 不受这个天花板影响，是真正该卡口的指标。
+    sat = None
+    if all_rounds:
+        sat = {name: route_metrics.followup_saturation(rounds)
+               for name, rounds in all_rounds.items()}
+        sat_verdict = route_metrics.saturation_verdict(sat)
+        lines += [
+            "",
+            "### 追问饱和率",
+            "",
+            "一个话题被追问到上限（问无可问）的比例。答得充分的候选人应该很快往下走，"
+            "只有答不出东西才会把每个话题都磨到上限。",
+            "",
+            "| 场景 | 话题数 | 追到上限 | 饱和率 | 每话题平均追问 |",
+            "|---|---|---|---|---|",
+        ]
+        for name, s in sat.items():
+            lines.append(
+                f"| {name} | {s['topics']} | {s['saturated']} | "
+                f"{s['saturation_rate']:.1%} | {s['mean_followups']} |"
+            )
+        lines.append("")
+        if sat_verdict["ok"]:
+            lines.append("- ✅ 饱和率判定通过")
+        else:
+            lines.append("- ❌ 饱和率判定未通过")
+            for failure in sat_verdict["failures"]:
+                lines.append(f"  - {failure}")
+
     lines += [
         "",
         "## 汇总",
@@ -289,19 +321,31 @@ def main():
     check = "--check" in sys.argv
     all_results = {}
     all_actions = {}
+    all_rounds = {}
     for name, answers in SCENARIOS:
         all_results[name], all_actions[name] = evaluate_scenario(name, answers)
-    write_report(all_results, all_actions)
+        all_rounds[name] = [
+            {"topic": r["topic"], "decision": r["decision"]} for r in all_results[name]
+        ]
+    write_report(all_results, all_actions, all_rounds)
 
-    # 决策路由敏感性：含糊回答必须比充分回答更常触发追问。
-    # --check 时把结论变成退出码，供 CI 卡口；默认只打印。
+    # 决策路由敏感性用饱和率卡口：全局追问率被「每话题最多追 3 轮」锁死，
+    # 回答质量的差别压在最后几个百分点里，测不出区分度。
     rates = {name: route_metrics.route_rates(acts) for name, acts in all_actions.items()}
-    verdict = route_metrics.sensitivity_verdict(rates)
+    sat = {name: route_metrics.followup_saturation(rounds)
+           for name, rounds in all_rounds.items()}
+    verdict = route_metrics.saturation_verdict(sat)
     print("\n=== 决策路由 ===")
     for name, r in rates.items():
         print(
             f"  {name}: 追问 {r['followup']:.1%} | 换话题 {r['switch_topic']:.1%} "
             f"| 结束 {r['end']:.1%} | {r['n']} 次决策"
+        )
+    print("\n=== 追问饱和率 ===")
+    for name, s in sat.items():
+        print(
+            f"  {name}: {s['saturated']}/{s['topics']} 个话题追到上限 "
+            f"({s['saturation_rate']:.1%}) | 每话题平均追问 {s['mean_followups']}"
         )
     if verdict["ok"]:
         print("  ✅ 敏感性检查通过")

@@ -77,6 +77,81 @@ def test_sensitivity_margin_is_inclusive():
     assert verdict["ok"] is True
 
 
+# ---------- 追问饱和率 ----------
+
+
+def _round(topic, action):
+    return {"topic": topic, "decision": {"action": action}}
+
+
+def test_saturation_counts_followups_per_topic():
+    rounds = [
+        _round("A", "switch_topic"),
+        _round("A", "followup"),
+        _round("A", "followup"),
+        _round("B", "switch_topic"),
+        _round("B", "followup"),
+    ]
+    s = rm.followup_saturation(rounds, max_followups=3)
+    assert s["topics"] == 2
+    assert s["per_topic"] == {"A": 2, "B": 1}
+    assert s["saturated"] == 0
+    assert s["mean_followups"] == 1.5
+
+
+def test_saturation_flags_topics_that_hit_the_cap():
+    rounds = [
+        _round("A", "switch_topic"),
+        _round("A", "followup"),
+        _round("A", "followup"),
+        _round("A", "followup"),
+        _round("B", "switch_topic"),
+        _round("B", "followup"),
+    ]
+    s = rm.followup_saturation(rounds, max_followups=3)
+    assert s["saturated"] == 1
+    assert s["saturation_rate"] == 0.5
+
+
+def test_saturation_handles_empty_rounds():
+    s = rm.followup_saturation([], max_followups=3)
+    assert s == {
+        "topics": 0,
+        "saturated": 0,
+        "saturation_rate": 0.0,
+        "mean_followups": 0.0,
+        "per_topic": {},
+    }
+
+
+def test_saturation_verdict_passes_when_hard_scenarios_saturate():
+    verdict = rm.saturation_verdict(
+        {
+            "good": {"saturation_rate": 0.0},
+            "vague": {"saturation_rate": 1.0},
+            "evasive": {"saturation_rate": 0.8},
+        }
+    )
+    assert verdict["ok"] is True
+
+
+def test_saturation_verdict_fails_when_gap_is_too_small():
+    verdict = rm.saturation_verdict(
+        {
+            "good": {"saturation_rate": 0.5},
+            "vague": {"saturation_rate": 0.6},
+            "evasive": {"saturation_rate": 0.55},
+        }
+    )
+    assert verdict["ok"] is False
+    assert len(verdict["failures"]) == 2
+
+
+def test_saturation_verdict_requires_good():
+    verdict = rm.saturation_verdict({"vague": {"saturation_rate": 1.0}})
+    assert verdict["ok"] is False
+
+
 if __name__ == "__main__":
     tests = [
         (name, fn)

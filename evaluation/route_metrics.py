@@ -12,6 +12,10 @@ from typing import Iterable
 ACTIONS = ("followup", "switch_topic", "end")
 HARD_SCENARIOS = ("vague", "evasive")
 DEFAULT_MARGIN = 0.15
+# 饱和率判定的默认间距：充分回答应当很少把话题追到上限，含糊回答则应当
+# 大量顶满。间距取 0.6——留够单场噪声的余量，又能区分「几乎不饱和」和
+# 「大部分饱和」这两种状态。
+DEFAULT_SATURATION_MARGIN = 0.6
 
 
 def route_rates(actions: Iterable[str]) -> dict:
@@ -52,6 +56,80 @@ def sensitivity_verdict(
         if not ok:
             failures.append(
                 f"{name} 追问率 {rate:.2f} 未比 good {good:.2f} 高出 {margin:.2f}"
+            )
+
+    return {
+        "ok": not failures and bool(details),
+        "good": good,
+        "margin": margin,
+        "details": details,
+        "failures": failures,
+    }
+
+
+def followup_saturation(rounds: list, max_followups: int = 3) -> dict:
+    """每个话题被追问了几轮，以及有多少话题被追到上限。
+
+    全局追问率会被上限锁死：每话题最多追 3 轮，节奏最多是
+    「换话题 + 追 3 轮」，追问率天花板 75%。回答质量的差别就压在最后
+    那几个百分点里，測不出来。饱和率不受这个压缩影响——答得充分时
+    面试官应当 1-2 轮就往下走，只有答不出东西才会一直磨到上限。
+    """
+    counts = {}
+    order = []
+    for r in rounds:
+        topic = r.get("topic") or ""
+        if topic not in counts:
+            counts[topic] = 0
+            order.append(topic)
+        if (r.get("decision") or {}).get("action") == "followup":
+            counts[topic] += 1
+
+    n = len(order)
+    if not n:
+        return {
+            "topics": 0,
+            "saturated": 0,
+            "saturation_rate": 0.0,
+            "mean_followups": 0.0,
+            "per_topic": {},
+        }
+    saturated = sum(1 for t in order if counts[t] >= max_followups)
+    return {
+        "topics": n,
+        "saturated": saturated,
+        "saturation_rate": round(saturated / n, 3),
+        "mean_followups": round(sum(counts.values()) / n, 2),
+        "per_topic": counts,
+    }
+
+
+def saturation_verdict(
+    stats_by_scenario: dict, margin: float = DEFAULT_SATURATION_MARGIN
+) -> dict:
+    """含糊场景的话题饱和率必须显著高于 good。
+
+    与 sensitivity_verdict 的方向一致（回答越差越该追问），但换了个
+    刻度：看有多少话题被追到「问无可问」，而不是看全局追问占比。
+    """
+    good_stats = stats_by_scenario.get("good")
+    if not good_stats:
+        return {"ok": False, "failures": ["缺少 good 场景，无法比较"], "details": []}
+
+    good = good_stats["saturation_rate"]
+    details = []
+    failures = []
+    for name in HARD_SCENARIOS:
+        stats = stats_by_scenario.get(name)
+        if stats is None:
+            failures.append(f"缺少 {name} 场景，无法比较")
+            continue
+        rate = stats["saturation_rate"]
+        ok = rate >= good + margin - 1e-9
+        details.append({"scenario": name, "saturation": rate, "ok": ok})
+        if not ok:
+            failures.append(
+                f"{name} 饱和率 {rate:.2f} 未比 good {good:.2f} 高出 {margin:.2f}"
             )
 
     return {
