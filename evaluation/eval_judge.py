@@ -256,8 +256,8 @@ def write_report(all_results: dict, all_actions: dict, all_rounds: dict | None =
             "",
             "> **本指标只做监控，不设通过/失败阈值。** 生成侧 `_ask_followup` / "
             "`_ask_topic_question` 使用 temperature=0.3，措辞每轮不同，会级联影响"
-            "下一轮决策。同一份代码两次运行的 good 饱和率实测分别为 33% 和 80%，"
-            "相差近 50 个百分点。单次结果没有统计意义，要看趋势需要多次运行取分布。",
+            "下一轮决策。同一份代码三次运行的 good 饱和率实测分别为 33%、50%、80%，"
+            "跨度近 50 个百分点。单次结果没有统计意义，要看趋势需要多次运行取分布。",
         ]
 
     lines += [
