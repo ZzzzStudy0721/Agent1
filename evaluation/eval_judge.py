@@ -212,12 +212,13 @@ def write_report(all_results: dict, all_actions: dict, all_rounds: dict | None =
         )
     lines.append("")
     lines.append(
-        f"敏感性判定（要求 vague/evasive 追问率 ≥ good + {verdict['margin']:.0%}）："
+        f"敏感性参考（要求 vague/evasive 追问率 ≥ good + {verdict['margin']:.0%}，"
+        "仅记录，不作为卡口）："
     )
     if verdict["ok"]:
-        lines.append("- ✅ 通过")
+        lines.append("- 达到预期")
     else:
-        lines.append("- ❌ 未通过")
+        lines.append("- 未达到预期")
         for failure in verdict["failures"]:
             lines.append(f"  - {failure}")
 
@@ -246,11 +247,18 @@ def write_report(all_results: dict, all_actions: dict, all_rounds: dict | None =
             )
         lines.append("")
         if sat_verdict["ok"]:
-            lines.append("- ✅ 饱和率判定通过")
+            lines.append("- ✅ 达到预期（仅供参考，不作为卡口）")
         else:
-            lines.append("- ❌ 饱和率判定未通过")
+            lines.append("- ⚠️ 未达到预期（仅供参考，不作为卡口）")
             for failure in sat_verdict["failures"]:
                 lines.append(f"  - {failure}")
+        lines += [
+            "",
+            "> **本指标只做监控，不设通过/失败阈值。** 生成侧 `_ask_followup` / "
+            "`_ask_topic_question` 使用 temperature=0.3，措辞每轮不同，会级联影响"
+            "下一轮决策。同一份代码两次运行的 good 饱和率实测分别为 33% 和 80%，"
+            "相差近 50 个百分点。单次结果没有统计意义，要看趋势需要多次运行取分布。",
+        ]
 
     lines += [
         "",
@@ -318,7 +326,6 @@ def write_report(all_results: dict, all_actions: dict, all_rounds: dict | None =
 
 
 def main():
-    check = "--check" in sys.argv
     all_results = {}
     all_actions = {}
     all_rounds = {}
@@ -329,30 +336,28 @@ def main():
         ]
     write_report(all_results, all_actions, all_rounds)
 
-    # 决策路由敏感性用饱和率卡口：全局追问率被「每话题最多追 3 轮」锁死，
-    # 回答质量的差别压在最后几个百分点里，测不出区分度。
+    # 决策路由指标只做监控记录，不设退出码。原因见报告里的说明：
+    # 生成侧 temperature=0.3 的措辞波动会级联影响决策，单次运行没有
+    # 统计意义（同代码两次运行 good 饱和率 33% vs 80%）。
     rates = {name: route_metrics.route_rates(acts) for name, acts in all_actions.items()}
     sat = {name: route_metrics.followup_saturation(rounds)
            for name, rounds in all_rounds.items()}
-    verdict = route_metrics.saturation_verdict(sat)
     print("\n=== 决策路由 ===")
     for name, r in rates.items():
         print(
             f"  {name}: 追问 {r['followup']:.1%} | 换话题 {r['switch_topic']:.1%} "
             f"| 结束 {r['end']:.1%} | {r['n']} 次决策"
         )
-    print("\n=== 追问饱和率 ===")
+    print("\n=== 追问饱和率（监控指标，不设阈值）===")
     for name, s in sat.items():
         print(
             f"  {name}: {s['saturated']}/{s['topics']} 个话题追到上限 "
             f"({s['saturation_rate']:.1%}) | 每话题平均追问 {s['mean_followups']}"
         )
-    if verdict["ok"]:
-        print("  ✅ 敏感性检查通过")
-    else:
-        print("  ❌ 敏感性检查未通过")
-        for failure in verdict["failures"]:
-            print(f"     - {failure}")
+    print(
+        "\n[i] 以上指标受生成侧随机性影响，单次结果仅供参考；"
+        "要看趋势请多次运行取分布。"
+    )
 
     calibration = calibrate_judge()
     write_calibration(calibration)
@@ -360,8 +365,6 @@ def main():
         "\nEvaluation complete. Next: label route_annotations.md and "
         "spot-score 5-8 questions for judge-human agreement."
     )
-    if check:
-        sys.exit(0 if verdict["ok"] else 1)
 
 
 if __name__ == "__main__":
