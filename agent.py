@@ -62,6 +62,40 @@ logger = logging.getLogger(__name__)
 MAX_ROUNDS = 20  # 面试官轮数的硬上限（guardrail）
 MAX_FOLLOWUPS = 3  # 每个话题追问轮数的硬上限（guardrail）
 
+# 回答充分性硬规则：字数低于阈值、或命中回避话术，就强制追问。
+# 实测 LLM 决策会把「候选人答不出来」读成「这个话题聊透了」，
+# 导致含糊回答的追问率反而低于充分回答（good 70% vs evasive 60%）。
+# prompt 改了两轮都没扭转，所以用一个确定性规则兜底。
+MIN_SUBSTANTIVE_CHARS = 20
+_VAGUE_MARKERS = (
+    '不记得',
+    '不知道',
+    '记不清',
+    '没怎么',
+    '不重要',
+    '还行',
+    '还可以',
+    '差不多',
+    '普通做法',
+    '那样做',
+    '大家都满意',
+    '态度决定',
+)
+
+
+def _needs_followup(answer: str) -> bool:
+    """回答是否明显没展开，以至于必须追问。
+
+    只做「明显不够充分」的判定，拿不准的一律交回 LLM：规则误判的代价
+    是追问了一个其实答得不错的候选人，比反过来更可控。
+    """
+    text = re.sub(r'\s+', '', answer or '')
+    if not text:
+        return False  # 没有回答的情况不归这里管
+    if len(text) < MIN_SUBSTANTIVE_CHARS:
+        return True
+    return any(marker in text for marker in _VAGUE_MARKERS)
+
 GREETING = (
     '你好，我是你的 AI 面试官。今天围绕你的简历和岗位 JD 自由提问，没有固定题单。'
     '请先简单介绍一下你自己，我会根据你的回答深入追问。'
@@ -465,20 +499,28 @@ def _decision_prompt(state: InterviewState, memory_block: str = '') -> str:
     return (
         '你是面试导演，决定面试官下一步动作。\n'
         '动作选项：\n'
-        '- followup：候选人刚回答的点值得深挖（回答过短、缺量化数据、回避核心、'
-        '或提到值得追问的技术细节）\n'
-        '- switch_topic：当前话题已聊透，切换到另一个未覆盖的话题\n'
+        '- followup：候选人的回答还没有达到该话题的考察要求——缺量化数据、'
+        '缺实现过程、回避核心、只有结论没有依据\n'
+        '- switch_topic：当前话题的考察要求**已经被满足**，切换到另一个未覆盖的话题\n'
         '- end：所有话题基本覆盖、对话已充分，可以结束面试\n\n'
+        '判断依据只有一个：候选人的回答是否满足了这个话题要考察的东西。\n'
+        '不要因为回答里出现了技术名词就认为值得追问——那不代表他讲清楚了；\n'
+        '也不要因为回答空洞就认为话题聊完了——那恰恰说明没考到，更需要追问。\n'
+        '回答含糊、回避、说"不记得"、只有结论没有过程，都是 followup 的强烈信号。\n'
+        '反过来，如果回答已经给出了具体数据、完整的实现过程和技术取舍的依据，\n'
+        '这个话题就算考到位了，应当 switch_topic，不要为了凑追问而追问。\n'
+        '追问是手段不是目的：候选人讲清楚了就该往前走，否则面试永远覆盖不完话题。\n\n'
         f'话题清单（编号. 话题名：考察说明）：\n{topic_list}\n\n'
         f'已覆盖话题编号：{covered or "无"}\n'
         f'当前话题编号：{state["current_topic"] or "无"}\n'
         f'当前话题已追问轮数：{state["topic_round_count"]}（上限 {MAX_FOLLOWUPS} 轮，'
         '达到后必须 switch_topic）\n\n'
         '规则：\n'
-        '1. 回答过短（少于 30 字）或缺量化数据时优先 followup\n'
+        '1. 回答过短（少于 30 字）、缺量化数据、避重就轻时，一律 followup\n'
         '2. 同一话题最多追问 3 轮，之后必须换话题\n'
-        '3. 优先挑选未覆盖的话题；topic_index 用清单里的编号\n'
-        '4. 话题已基本覆盖时选 end\n\n'
+        '3. 只有在当前话题的考察要求被满足后，才轮换到未覆盖的话题；'
+        'topic_index 用清单里的编号\n'
+        '4. 话题已基本覆盖且都答得充分时选 end\n\n'
         f'{mem}'
         f'对话历史：\n{_history_text(state["messages"])}\n\n'
         '现在决定下一步。'
@@ -489,21 +531,32 @@ def decision_node(state: InterviewState) -> dict:
     """决定面试官的下一步动作（followup / switch_topic / end）。"""
     topics = state['topics']
     covered = state['covered_topics']
-    llm = models.get_chat_model(temperature=0).with_structured_output(
-        Decision, method=models.STRUCTURED_METHOD
-    )
     # 记忆在开场（prepare_node）就检索好存进 state 了，这里不重复检索
     current = state['topics'][state['current_topic'] - 1] if state['current_topic'] else ''
     memory_block = memory.format_block(state.get('memory_lines') or [], topic=current)
     prompt = _decision_prompt(state, memory_block)
-    try:
-        d = llm.invoke(prompt, config={'callbacks': models.get_callbacks()})
-        if not isinstance(d, Decision):
+
+    # 硬规则优先：回答明显没展开时不调 LLM。LLM 会把「答不出来」
+    # 读成「聊透了」，实测含糊场景的追问率反而低，见 _needs_followup 的注释。
+    # 边界（开局无话题、追问已到上限）照样交给 _sanitize_decision 兜底。
+    last_answer = next(
+        (m.content for m in reversed(state['messages']) if m.type == 'human'), ''
+    )
+    if _needs_followup(last_answer):
+        d = Decision(action='followup')
+        logger.info('decision: followup (answer-not-substantive rule)')
+    else:
+        llm = models.get_chat_model(temperature=0).with_structured_output(
+            Decision, method=models.STRUCTURED_METHOD
+        )
+        try:
+            d = llm.invoke(prompt, config={'callbacks': models.get_callbacks()})
+            if not isinstance(d, Decision):
+                d = None
+        except Exception:
             d = None
-    except Exception:
-        d = None
-    if d is None:
-        d = Decision(action='switch_topic')
+        if d is None:
+            d = Decision(action='switch_topic')
     d = _sanitize_decision(
         d,
         topics,

@@ -26,6 +26,19 @@ import pytest  # noqa: E402
 
 TOPICS = ["话题A：说明A", "话题B：说明B", "话题C：说明C"]
 
+# 回答充分性硬规则（agent._needs_followup）会把短于 20 字、或含回避话术的
+# 回答直接判为 followup，不再走脚本化的 LLM 决策。这里用够长、有实质内容的
+# 回答，才能让这些测试继续验证它们本来要验证的东西（wrap / 评分 / 落盘）。
+ANSWER_LONG = (
+    "我毕设做的是基于 YOLOv8n 和 DeepSORT 的交通视频车辆检测与计数系统，"
+    "检测精度 mAP@0.5 达到 93.2%，ID 切换比 SORT 降低 46.7%。"
+)
+ANSWER_LONG_2 = (
+    "车辆计数采用虚拟检测线算法，配合最小尺寸过滤、有效区域掩码和 Track ID 去重，"
+    "计数误差控制在 3.5% 以内。"
+)
+ANSWER_LONG_3 = "系统用 PyQt5 做界面、Flask 提供接口，模型通过 ONNX 导出后加速推理。"
+
 
 class FakeLLM:
     """Stub chat model: structured output returns a scripted Decision — or a
@@ -125,12 +138,12 @@ def test_first_run_greets_and_interrupts(loop_graph):
 
 def test_resume_runs_one_interviewer_turn(loop_graph):
     config, _ = _start(loop_graph, "t-turn")
-    result = loop_graph.invoke(Command(resume="我用 YOLOv8n。"), config)
+    result = loop_graph.invoke(Command(resume=ANSWER_LONG), config)
     assert "__interrupt__" in result, "open interview keeps waiting for answers"
     assert not result["finished"]
     assert result["round_count"] == 1
     assert result["messages"][-2].type == "human"
-    assert result["messages"][-2].content == "我用 YOLOv8n。"
+    assert result["messages"][-2].content == ANSWER_LONG
     assert result["messages"][-1].type == "ai"
     assert result["messages"][-1].content == "追问：请补充量化数据。"
 
@@ -174,7 +187,7 @@ def test_end_decision_wraps_interview(monkeypatch):
     )
     graph = agent.build_interview_graph(MemorySaver())
     config, _ = _start(graph, "t-wrap")
-    result = graph.invoke(Command(resume="介绍完毕。"), config)
+    result = graph.invoke(Command(resume=ANSWER_LONG), config)
     assert "__interrupt__" not in result, "wrap must end the graph"
     assert result["finished"]
     assert result["messages"][-1].type == "ai"
@@ -194,7 +207,7 @@ def test_wrap_records_structured_score(monkeypatch):
     )
     graph = agent.build_interview_graph(MemorySaver())
     config, _ = _start(graph, "t-score")
-    result = graph.invoke(Command(resume="介绍完毕。"), config)
+    result = graph.invoke(Command(resume=ANSWER_LONG), config)
 
     assert result["score"]["technical_depth"] == 7
     assert result["score"]["star_completeness"] == 5
@@ -220,7 +233,7 @@ def test_scoring_failure_falls_back_to_text(monkeypatch, tmp_path):
     monkeypatch.setattr(agent.models, "get_chat_model", lambda temperature=0: llm)
     graph = agent.build_interview_graph(MemorySaver())
     config, _ = _start(graph, "t-score-fail")
-    result = graph.invoke(Command(resume="介绍完毕。"), config)
+    result = graph.invoke(Command(resume=ANSWER_LONG), config)
 
     assert result["finished"], "wrap must still finish"
     assert result["score"] == {}
@@ -239,9 +252,9 @@ def test_wrap_records_history_entry(monkeypatch, tmp_path):
     monkeypatch.setattr(agent.models, "get_chat_model", lambda temperature=0: llm)
     graph = agent.build_interview_graph(MemorySaver())
     config, _ = _start(graph, "t-history")
-    graph.invoke(Command(resume="毕设做的是车辆检测。"), config)  # one interviewer turn
+    graph.invoke(Command(resume=ANSWER_LONG), config)  # one interviewer turn
     llm._decision = agent.Decision(action="end")  # then wrap up
-    graph.invoke(Command(resume="用的是 YOLOv8n。"), config)
+    graph.invoke(Command(resume=ANSWER_LONG_2), config)
 
     entries = history.load_history()
     assert len(entries) == 1, "exactly one entry per finished interview"
@@ -268,7 +281,7 @@ def test_report_filename_carries_a_timestamp(monkeypatch, tmp_path):
     )
     graph = agent.build_interview_graph(MemorySaver())
     config, _ = _start(graph, "t-report")
-    graph.invoke(Command(resume="介绍完毕。"), config)
+    graph.invoke(Command(resume=ANSWER_LONG), config)
 
     report = history.load_history()[0]["report"]
     assert re.fullmatch(r"interview_report_\d{8}_\d{4}\.md", report), report
@@ -293,7 +306,7 @@ def test_report_filename_is_imposed_on_the_model(monkeypatch, tmp_path):
     )
     graph = agent.build_interview_graph(MemorySaver())
     config, _ = _start(graph, "t-report-name")
-    graph.invoke(Command(resume="介绍完毕。"), config)
+    graph.invoke(Command(resume=ANSWER_LONG), config)
 
     report = history.load_history()[0]["report"]
     assert re.fullmatch(r"interview_report_\d{8}_\d{4}\.md", report), report
@@ -313,7 +326,7 @@ def test_structured_calls_pin_function_calling(monkeypatch):
     monkeypatch.setattr(agent.models, "get_chat_model", lambda temperature=0: llm)
     graph = agent.build_interview_graph(MemorySaver())
     config, _ = _start(graph, "t-method")
-    graph.invoke(Command(resume="介绍完毕。"), config)
+    graph.invoke(Command(resume=ANSWER_LONG), config)
 
     assert llm.methods, "no structured call reached the model"
     assert set(llm.methods) == {agent.models.STRUCTURED_METHOD}
@@ -329,7 +342,7 @@ def test_finished_thread_gets_closing_note(monkeypatch):
     )
     graph = agent.build_interview_graph(MemorySaver())
     config, _ = _start(graph, "t-farewell")
-    result = graph.invoke(Command(resume="介绍完毕。"), config)
+    result = graph.invoke(Command(resume=ANSWER_LONG), config)
     assert result["finished"]
     # a new message on the finished thread reruns the graph: prepare sees
     # finished=True and answers with the closing note instead of a greeting
@@ -373,9 +386,9 @@ def test_session_dump_records_every_turn(monkeypatch, tmp_path):
 
     graph = agent.build_interview_graph(MemorySaver())
     config, _ = _start(graph, "t-session-dump")
-    graph.invoke(Command(resume="我是应届生，毕设做车辆检测。"), config)
-    graph.invoke(Command(resume="用了 YOLOv8n，35FPS。"), config)
-    result = graph.invoke(Command(resume="还需要时间准备。"), config)
+    graph.invoke(Command(resume=ANSWER_LONG), config)
+    graph.invoke(Command(resume=ANSWER_LONG_2), config)
+    result = graph.invoke(Command(resume=ANSWER_LONG_3), config)
 
     assert result["finished"]
     sessions = history.load_sessions()
@@ -387,8 +400,8 @@ def test_session_dump_records_every_turn(monkeypatch, tmp_path):
     assert turns[0]["topic"] == TOPICS[0]
     # 回答配的是问题之后收到的输入：第 1 个问题是在听完开场回答后才生成的，
     # 所以它的回答是第二条输入，而不是开场那条。
-    assert turns[0]["answer"] == "用了 YOLOv8n，35FPS。"
-    assert turns[1]["answer"] == "还需要时间准备。"
+    assert turns[0]["answer"] == ANSWER_LONG_2
+    assert turns[1]["answer"] == ANSWER_LONG_3
 
 
 def _msg(kind: str, content: str):
@@ -444,8 +457,8 @@ def test_turns_accumulate_across_rounds(monkeypatch, tmp_path):
 
     graph = agent.build_interview_graph(MemorySaver())
     config, _ = _start(graph, "t-turns-accumulate")
-    result = graph.invoke(Command(resume="第一轮回答。"), config)
-    result = graph.invoke(Command(resume="第二轮回答。"), config)
+    result = graph.invoke(Command(resume=ANSWER_LONG), config)
+    result = graph.invoke(Command(resume=ANSWER_LONG_2), config)
 
     assert [t["topic"] for t in result["turns"]] == [TOPICS[0], TOPICS[1]]
     assert [t["round"] for t in result["turns"]] == [1, 2]
