@@ -23,6 +23,7 @@ if sys.platform == "win32":
 import agent  # noqa: E402
 from langchain_core.messages import HumanMessage  # noqa: E402
 
+import route_metrics  # noqa: E402
 from judge import evidence_is_grounded, judge_question, summarize  # noqa: E402
 
 EVAL_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -127,13 +128,18 @@ def write_calibration(results: list) -> None:
     print(f"\n[i] calibration appended to {report_path}")
 
 
-def run_scripted_interview(answers: list) -> list:
-    """用脚本化回答驱动一整场面试；返回每一轮的记录
-    （问题文本、decision、话题，以及面试官当时看到的历史）。"""
+def run_scripted_interview(answers: list) -> tuple:
+    """用脚本化回答驱动一整场面试。
+
+    返回 (rounds, actions)：rounds 是每轮可评估的提问记录，
+    actions 是完整决策序列（含触发结束的那一轮，它的 output 是总结而非问题，
+    所以不能进 rounds 给 judge 评分，但必须计入路由统计）。
+    """
     graph = agent.build_turn_graph()
     state = agent.init_state(agent.DEFAULT_TOPICS)
     pool = itertools.cycle(answers)
     rounds = []
+    actions = []
     while not state["finished"]:
         ans = next(pool)
         state["messages"] = state["messages"] + [HumanMessage(content=ans)]
@@ -141,6 +147,7 @@ def run_scripted_interview(answers: list) -> list:
         state["decision"] = {}
         result = graph.invoke(state)
         state = dict(result)
+        actions.append((state.get("decision") or {}).get("action"))
         if state["finished"]:
             break
         rounds.append(
@@ -156,13 +163,13 @@ def run_scripted_interview(answers: list) -> list:
                 "history": agent._history_text(state["messages"][:-1], last_n=6),
             }
         )
-    return rounds
+    return rounds, actions
 
 
-def evaluate_scenario(name: str, answers: list) -> list:
-    """跑一个场景并评判每一个问题；返回评判记录。"""
+def evaluate_scenario(name: str, answers: list) -> tuple:
+    """跑一个场景并评判每一个问题；返回 (评判记录, 决策序列)。"""
     print(f"\n=== scenario: {name} ===")
-    rounds = run_scripted_interview(answers)
+    rounds, actions = run_scripted_interview(answers)
     print(f"[i] {len(rounds)} interviewer questions collected")
     results = []
     for i, r in enumerate(rounds, 1):
@@ -177,15 +184,43 @@ def evaluate_scenario(name: str, answers: list) -> list:
         print(f"  [{i}/{len(rounds)}] rel={v.relevance} spe={v.specificity} "
               f"dep={v.depth} 证据{'可回查' if grounded else '未在原文找到'} "
               f"({time.perf_counter() - t0:.1f}s)")
-    return results
+    return results, actions
 
 
-def write_report(all_results: dict) -> None:
+def write_report(all_results: dict, all_actions: dict) -> None:
     """写出 markdown 报告 + 一份决策路由标注模板。"""
+    rates = {name: route_metrics.route_rates(acts) for name, acts in all_actions.items()}
+    verdict = route_metrics.sensitivity_verdict(rates)
     lines = [
         "# 对话质量评估报告（LLM-as-judge）",
         "",
         f"> 生成时间：{time.strftime('%Y-%m-%d %H:%M')}；judge 后端与生成端异源",
+        "",
+        "## 决策路由",
+        "",
+        "回答质量应当改变追问策略：含糊回答应比充分回答更容易触发追问。",
+        "追问率 = 追问次数 / 全部决策次数（含触发结束的那一轮）。",
+        "",
+        "| 场景 | 决策数 | 追问率 | 换话题率 | 结束率 |",
+        "|---|---|---|---|---|",
+    ]
+    for name in all_actions:
+        r = rates[name]
+        lines.append(
+            f"| {name} | {r['n']} | {r['followup']:.1%} | "
+            f"{r['switch_topic']:.1%} | {r['end']:.1%} |"
+        )
+    lines.append("")
+    lines.append(
+        f"敏感性判定（要求 vague/evasive 追问率 ≥ good + {verdict['margin']:.0%}）："
+    )
+    if verdict["ok"]:
+        lines.append("- ✅ 通过")
+    else:
+        lines.append("- ❌ 未通过")
+        for failure in verdict["failures"]:
+            lines.append(f"  - {failure}")
+    lines += [
         "",
         "## 汇总",
         "",
@@ -251,13 +286,38 @@ def write_report(all_results: dict) -> None:
 
 
 def main():
+    check = "--check" in sys.argv
     all_results = {}
+    all_actions = {}
     for name, answers in SCENARIOS:
-        all_results[name] = evaluate_scenario(name, answers)
-    write_report(all_results)
+        all_results[name], all_actions[name] = evaluate_scenario(name, answers)
+    write_report(all_results, all_actions)
+
+    # 决策路由敏感性：含糊回答必须比充分回答更常触发追问。
+    # --check 时把结论变成退出码，供 CI 卡口；默认只打印。
+    rates = {name: route_metrics.route_rates(acts) for name, acts in all_actions.items()}
+    verdict = route_metrics.sensitivity_verdict(rates)
+    print("\n=== 决策路由 ===")
+    for name, r in rates.items():
+        print(
+            f"  {name}: 追问 {r['followup']:.1%} | 换话题 {r['switch_topic']:.1%} "
+            f"| 结束 {r['end']:.1%} | {r['n']} 次决策"
+        )
+    if verdict["ok"]:
+        print("  ✅ 敏感性检查通过")
+    else:
+        print("  ❌ 敏感性检查未通过")
+        for failure in verdict["failures"]:
+            print(f"     - {failure}")
+
     calibration = calibrate_judge()
     write_calibration(calibration)
-    print("\nEvaluation complete. Next: label route_annotations.md and spot-score 5-8 questions for judge-human agreement.")
+    print(
+        "\nEvaluation complete. Next: label route_annotations.md and "
+        "spot-score 5-8 questions for judge-human agreement."
+    )
+    if check:
+        sys.exit(0 if verdict["ok"] else 1)
 
 
 if __name__ == "__main__":
