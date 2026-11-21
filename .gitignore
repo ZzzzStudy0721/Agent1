@@ -20,6 +20,7 @@ reports/
 # Local judge calibration labels (contain verbatim interview transcript)
 evaluation/human_labels.json
 evaluation/calibration_mixed_set.json
+evaluation/route_repeat.json
 evaluation/session_report_*.md
 
 # Streamlit

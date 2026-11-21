@@ -67,6 +67,33 @@ def sensitivity_verdict(
     }
 
 
+def aggregate_runs(values: list[float]) -> dict:
+    """把多次运行的同一个指标聚合成分布描述。
+
+    单次运行不可靠时（生成侧温度带来的措辞波动会级联影响决策），
+    有意义的问题不再是「这次是多少」，而是「它的分布长什么样」。
+    中位数比均值更抗单次极端值。
+    """
+    if not values:
+        raise ValueError("没有可聚合的运行结果")
+    ordered = sorted(values)
+    n = len(ordered)
+    median = (
+        ordered[n // 2]
+        if n % 2
+        else (ordered[n // 2 - 1] + ordered[n // 2]) / 2
+    )
+    return {
+        "n": n,
+        "mean": round(sum(ordered) / n, 3),
+        "median": round(median, 3),
+        "min": round(ordered[0], 3),
+        "max": round(ordered[-1], 3),
+        "spread": round(ordered[-1] - ordered[0], 3),
+        "values": [round(v, 3) for v in values],
+    }
+
+
 def followup_saturation(rounds: list, max_followups: int = 3) -> dict:
     """每个话题被追问了几轮，以及有多少话题被追到上限。
 

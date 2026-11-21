@@ -152,6 +152,35 @@ def test_saturation_verdict_requires_good():
     assert verdict["ok"] is False
 
 
+# ---------- 多次运行聚合 ----------
+
+
+def test_aggregate_runs_reports_spread_and_median():
+    s = rm.aggregate_runs([0.33, 0.8, 0.5])
+    assert s["n"] == 3
+    assert s["median"] == 0.5
+    assert s["min"] == 0.33
+    assert s["max"] == 0.8
+    assert s["spread"] == 0.47
+
+
+def test_aggregate_runs_median_of_even_count():
+    assert rm.aggregate_runs([0.2, 0.4, 0.6, 1.0])["median"] == 0.5
+
+
+def test_aggregate_runs_keeps_original_order_in_values():
+    s = rm.aggregate_runs([0.8, 0.33])
+    assert s["values"] == [0.8, 0.33]
+
+
+def test_aggregate_runs_rejects_empty():
+    try:
+        rm.aggregate_runs([])
+        raise AssertionError("空列表应报错")
+    except ValueError:
+        pass
+
+
 if __name__ == "__main__":
     tests = [
         (name, fn)
