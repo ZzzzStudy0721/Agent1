@@ -181,6 +181,83 @@ def test_aggregate_runs_rejects_empty():
         pass
 
 
+# ---------- 重复运行编排 ----------
+
+
+def _scenarios():
+    return [("good", ["good"]), ("vague", ["vague"]), ("evasive", ["evasive"])]
+
+
+def _runner_by_name():
+    """good 不追问；vague/evasive 追满 3 轮。"""
+
+    def runner(answers):
+        name = answers[0]
+        n = 0 if name == "good" else 3
+        rounds = [{"topic": "T1", "decision": {"action": "switch_topic"}}]
+        rounds += [{"topic": "T1", "decision": {"action": "followup"}}] * n
+        actions = ["switch_topic"] + ["followup"] * n + ["end"]
+        return rounds, actions
+
+    return runner
+
+
+def test_repeat_route_runs_aggregates_and_counts_margin_passes():
+    out = rm.repeat_route_runs(2, _scenarios(), _runner_by_name())
+
+    assert out["runs"] == 2
+    assert len(out["per_run"]) == 2
+    assert out["summary"]["good"]["followup"]["median"] == 0.0
+    assert out["summary"]["vague"]["followup"]["median"] == 0.6
+    assert out["summary"]["vague"]["saturation"]["median"] == 1.0
+    assert out["summary"]["good"]["saturation"]["median"] == 0.0
+    assert out["checks"] == {
+        "runs": 2,
+        "followup_margin_ok": 2,
+        "saturation_margin_ok": 2,
+    }
+
+
+def test_repeat_route_runs_counts_failed_margins():
+    def runner(answers):
+        rounds = [{"topic": "T1", "decision": {"action": "followup"}}] * 3
+        return rounds, ["followup"] * 4
+
+    out = rm.repeat_route_runs(3, _scenarios(), runner)
+
+    assert out["checks"]["followup_margin_ok"] == 0
+    assert out["checks"]["saturation_margin_ok"] == 0
+
+
+def test_repeat_route_runs_calls_on_run_for_each_scenario_and_run():
+    seen = []
+
+    def on_run(i, name, snap):
+        seen.append((i, name, snap["followup_rate"]))
+
+    rm.repeat_route_runs(2, _scenarios(), _runner_by_name(), on_run=on_run)
+
+    assert [(i, name) for i, name, _ in seen] == [
+        (1, "good"),
+        (1, "vague"),
+        (1, "evasive"),
+        (2, "good"),
+        (2, "vague"),
+        (2, "evasive"),
+    ]
+    assert seen[1][2] == 0.6
+
+
+def test_repeat_route_runs_uses_the_passed_scenarios_only():
+    """不隐式依赖 eval_judge 的全局 SCENARIOS，方便在测试里换数据集。"""
+    out = rm.repeat_route_runs(
+        1, [("good", ["good"]), ("vague", ["vague"])], _runner_by_name()
+    )
+
+    assert set(out["summary"]) == {"good", "vague"}
+    assert out["per_run"][0]["vague"]["followup_rate"] == 0.6
+
+
 if __name__ == "__main__":
     tests = [
         (name, fn)

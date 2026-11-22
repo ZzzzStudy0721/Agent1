@@ -7,6 +7,7 @@
 
 纯函数，不调 LLM，可以直接进 CI；真实数据由 eval_judge.py 采集后传入。
 """
+import time
 from typing import Iterable
 
 ACTIONS = ("followup", "switch_topic", "end")
@@ -165,4 +166,76 @@ def saturation_verdict(
         "margin": margin,
         "details": details,
         "failures": failures,
+    }
+
+
+def repeat_route_runs(runs: int, scenarios: list, runner, on_run=None) -> dict:
+    """重复跑 N 次每个场景，返回每次快照与跨次分布。
+
+    runner(answers) 必须返回 (rounds, actions)，与 run_scripted_interview
+    同签名。抽成函数是为了让 eval_judge.py 复用同一套测量，而不是各自
+    再实现一遍。
+    """
+    per_run = []
+    started = time.perf_counter()
+
+    for i in range(1, runs + 1):
+        snapshot = {}
+        for name, answers in scenarios:
+            t = time.perf_counter()
+            rounds, actions = runner(answers)
+            rounds = [
+                {"topic": r.get("topic"), "decision": r.get("decision")} for r in rounds
+            ]
+            sat = followup_saturation(rounds)
+            rate = route_rates(actions)["followup"]
+            snapshot[name] = {
+                "saturation_rate": sat["saturation_rate"],
+                "mean_followups": sat["mean_followups"],
+                "topics": sat["topics"],
+                "followup_rate": rate,
+                "seconds": round(time.perf_counter() - t, 1),
+            }
+            if on_run:
+                on_run(i, name, snapshot[name])
+        per_run.append(snapshot)
+
+    summary = {
+        name: {
+            "saturation": aggregate_runs(
+                [r[name]["saturation_rate"] for r in per_run]
+            ),
+            "followup": aggregate_runs([r[name]["followup_rate"] for r in per_run]),
+        }
+        for name, _ in scenarios
+    }
+
+    followup_ok = sum(
+        1
+        for r in per_run
+        if sensitivity_verdict(
+            {name: {"followup": r[name]["followup_rate"]} for name, _ in scenarios}
+        )["ok"]
+    )
+    saturation_ok = sum(
+        1
+        for r in per_run
+        if saturation_verdict(
+            {name: {"saturation_rate": r[name]["saturation_rate"]}
+             for name, _ in scenarios}
+        )["ok"]
+    )
+
+    return {
+        "runs": runs,
+        "total_seconds": round(time.perf_counter() - started, 1),
+        "per_run": per_run,
+        "summary": summary,
+        "checks": {
+            "runs": runs,
+            "followup_margin_ok": followup_ok,
+            "saturation_margin_ok": saturation_ok,
+        },
+        "note": "指标只做监控。生成侧 temperature=0.3 的措辞波动会级联影响决策，"
+                "单次结果没有统计意义，看median和跨度。",
     }

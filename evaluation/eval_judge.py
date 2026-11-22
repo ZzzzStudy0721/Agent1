@@ -3,8 +3,14 @@
 并输出一份报告，外加一份决策路由标注模板
 供人工标注使用。
 
-用法：python evaluation/eval_judge.py   （实跑；3 个场景合计约 150 次 LLM 调用）
+用法：
+    python evaluation/eval_judge.py              # 默认重复 5 次
+    python evaluation/eval_judge.py --repeat 3   # 指定次数
+    python evaluation/eval_judge.py --repeat 0   # 跳过重复测量
+
+成本：质量评测约 150 次 LLM 调用；每次重复测量约 180 次。
 """
+import argparse
 import itertools
 import os
 import sys
@@ -187,7 +193,12 @@ def evaluate_scenario(name: str, answers: list) -> tuple:
     return results, actions
 
 
-def write_report(all_results: dict, all_actions: dict, all_rounds: dict | None = None) -> None:
+def write_report(
+    all_results: dict,
+    all_actions: dict,
+    all_rounds: dict | None = None,
+    repeat_summary: dict | None = None,
+) -> None:
     """写出 markdown 报告 + 一份决策路由标注模板。"""
     rates = {name: route_metrics.route_rates(acts) for name, acts in all_actions.items()}
     verdict = route_metrics.sensitivity_verdict(rates)
@@ -256,8 +267,38 @@ def write_report(all_results: dict, all_actions: dict, all_rounds: dict | None =
             "",
             "> **本指标只做监控，不设通过/失败阈值。** 生成侧 `_ask_followup` / "
             "`_ask_topic_question` 使用 temperature=0.3，措辞每轮不同，会级联影响"
-            "下一轮决策。同一份代码三次运行的 good 饱和率实测分别为 33%、50%、80%，"
-            "跨度近 50 个百分点。单次结果没有统计意义，要看趋势需要多次运行取分布。",
+            "下一轮决策，单次结果没有统计意义。上面的单次表只用于对照，"
+            "下面的重复运行分布才是该看的数据。",
+        ]
+
+    if repeat_summary:
+        checks = repeat_summary["checks"]
+        runs = repeat_summary["runs"]
+        lines += [
+            "",
+            f"### 重复运行分布（{runs} 次）",
+            "",
+            "每次运行都是一整场新的脚本化面试；看中位数与跨度，不看单次快照。",
+            "",
+            "| 场景 | 追问率 中位数 | 追问率 范围 | 跨度 | "
+            "饱和率 中位数 | 饱和率 范围 | 跨度 |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for name, s in repeat_summary["summary"].items():
+            f, sat = s["followup"], s["saturation"]
+            lines.append(
+                f"| {name} | {f['median']:.1%} | {f['min']:.1%}–{f['max']:.1%} "
+                f"| {f['spread']:.1%} | {sat['median']:.1%} "
+                f"| {sat['min']:.1%}–{sat['max']:.1%} | {sat['spread']:.1%} |"
+            )
+        lines += [
+            "",
+            f"- 追问率 margin（vague/evasive ≥ good + "
+            f"{route_metrics.DEFAULT_MARGIN:.0%}）："
+            f"**{checks['followup_margin_ok']}/{checks['runs']}** 次运行成立",
+            f"- 饱和率 margin（vague/evasive ≥ good + "
+            f"{route_metrics.DEFAULT_SATURATION_MARGIN:.0%}）："
+            f"**{checks['saturation_margin_ok']}/{checks['runs']}** 次运行成立",
         ]
 
     lines += [
@@ -326,6 +367,17 @@ def write_report(all_results: dict, all_actions: dict, all_rounds: dict | None =
 
 
 def main():
+    parser = argparse.ArgumentParser(
+        description="脚本化场景评测：提问质量 + 决策路由重复测量"
+    )
+    parser.add_argument(
+        "--repeat",
+        type=int,
+        default=5,
+        help="决策路由重复测量次数（默认 5；0 表示只跑单次对照）",
+    )
+    args = parser.parse_args()
+
     all_results = {}
     all_actions = {}
     all_rounds = {}
@@ -334,29 +386,66 @@ def main():
         all_rounds[name] = [
             {"topic": r["topic"], "decision": r["decision"]} for r in all_results[name]
         ]
-    write_report(all_results, all_actions, all_rounds)
+
+    repeat_summary = None
+    if args.repeat > 0:
+        # 放在质量评测之后、写报告之前：测量本身失败不该让已经跑完的
+        # 质量报告也丢掉。
+        try:
+            def show(i, name, snap):
+                print(
+                    f"  [repeat {i}/{args.repeat}] {name}: "
+                    f"饱和 {snap['saturation_rate']:.1%} | "
+                    f"追问 {snap['followup_rate']:.1%} | {snap['seconds']}s",
+                    flush=True,
+                )
+
+            print(f"\n=== 决策路由重复测量（{args.repeat} 次）===")
+            repeat_summary = route_metrics.repeat_route_runs(
+                args.repeat, SCENARIOS, run_scripted_interview, on_run=show
+            )
+        except Exception as exc:
+            print(f"[!] repeated route measurement failed: {exc}")
+    else:
+        print("\n[i] --repeat 0：跳过重复测量，只保留单次对照")
+
+    write_report(all_results, all_actions, all_rounds, repeat_summary)
 
     # 决策路由指标只做监控记录，不设退出码。原因见报告里的说明：
-    # 生成侧 temperature=0.3 的措辞波动会级联影响决策，单次运行没有
-    # 统计意义（同代码两次运行 good 饱和率 33% vs 80%）。
+    # 生成侧 temperature=0.3 的措辞波动会级联影响决策，单次结果没有统计意义。
     rates = {name: route_metrics.route_rates(acts) for name, acts in all_actions.items()}
     sat = {name: route_metrics.followup_saturation(rounds)
            for name, rounds in all_rounds.items()}
-    print("\n=== 决策路由 ===")
+    print("\n=== 决策路由（单次，仅对照）===")
     for name, r in rates.items():
         print(
             f"  {name}: 追问 {r['followup']:.1%} | 换话题 {r['switch_topic']:.1%} "
             f"| 结束 {r['end']:.1%} | {r['n']} 次决策"
         )
-    print("\n=== 追问饱和率（监控指标，不设阈值）===")
+    print("\n=== 追问饱和率（单次，仅对照）===")
     for name, s in sat.items():
         print(
             f"  {name}: {s['saturated']}/{s['topics']} 个话题追到上限 "
             f"({s['saturation_rate']:.1%}) | 每话题平均追问 {s['mean_followups']}"
         )
+    if repeat_summary:
+        checks = repeat_summary["checks"]
+        print(f"\n=== 重复运行分布（{repeat_summary['runs']} 次）===")
+        for name, s in repeat_summary["summary"].items():
+            f, st = s["followup"], s["saturation"]
+            print(
+                f"  {name}: 追问 中位数 {f['median']:.1%} "
+                f"(范围 {f['min']:.1%}–{f['max']:.1%}, 跨度 {f['spread']:.1%}) | "
+                f"饱和 中位数 {st['median']:.1%} "
+                f"(范围 {st['min']:.1%}–{st['max']:.1%}, 跨度 {st['spread']:.1%})"
+            )
+        print(
+            f"  margin 成立：追问 {checks['followup_margin_ok']}/{checks['runs']} 次，"
+            f"饱和 {checks['saturation_margin_ok']}/{checks['runs']} 次"
+        )
     print(
-        "\n[i] 以上指标受生成侧随机性影响，单次结果仅供参考；"
-        "要看趋势请多次运行取分布。"
+        "\n[i] 单次结果受生成侧随机性影响，以重复运行分布为准；"
+        "报告见 evaluation/report_judge.md"
     )
 
     calibration = calibrate_judge()
