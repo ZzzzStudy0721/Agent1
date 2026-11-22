@@ -124,6 +124,22 @@ class Decision(BaseModel):
     topic_index: int = 0  # 话题列表中的 1-based 编号；仅用于 switch_topic
 
 
+class AnswerAssessment(BaseModel):
+    """候选人单条回答的质量评估。
+
+    与 Decision 分开：判断「这条回答讲得怎么样」和决定「下一步做什么」
+    是两个任务。实测把两者塞进一次调用时，模型会把「候选人答不出来」
+    读成「话题聊透了」，追问率反而低于充分回答的场景。
+    """
+
+    sufficiency: int = Field(
+        ge=1,
+        le=5,
+        description='这条回答本身的质量：1=空话或回避；3=有具体信息但缺证据；5=做法、数据、取舍都讲清楚了',
+    )
+    missing: str = Field(description='还缺什么，一句话；已经充分就写「无」')
+
+
 class InterviewScore(BaseModel):
     """wrap 节点的结构化评分：五个维度各 1-10 分，外加文字点评。
 
@@ -486,7 +502,38 @@ def route_start(state: InterviewState) -> str:
 # ---------------- 图节点 ----------------
 
 
-def _decision_prompt(state: InterviewState, memory_block: str = '') -> str:
+def _assess_answer(answer: str, llm=None) -> AnswerAssessment:
+    """独立评估候选人这次回答本身的质量。
+
+    只做判断，不决定动作。把「答得够不够」从决策任务里拆出来，
+    是因为实测两者混在一起时，模型会用「还能问什么」代替「答到了没有」。
+
+    输入只有回答文本，不带话题和上文。原因：一旦看到话题，模型会拿回答
+    去核对话题清单，按覆盖率打分——再宽的话题也永远考不完，好回答一样被
+    压成低分；而这层核对本来就能由随后的决策调用完成。只看回答文本还让
+    评分与提问措辞解耦，不会每轮漂移。
+    """
+    llm = llm or models.get_chat_model(temperature=0)
+    prompt = (
+        '你在评估面试中候选人的一条回答本身的质量。\n'
+        '只看这条回答：里面有没有具体的做法和可核查的证据。\n\n'
+        '质量锚点（1-5）：\n'
+        '1=空话、回避或答非所问，没有任何技术内容（只谈态度、感受、'
+        '「时间紧」「记不清」之类）\n'
+        '2=有结论但没依据（「用了 YOLOv8」「效果还可以」）\n'
+        '3=有具体信息，但只有一处，缺数据、实现过程或取舍依据\n'
+        '4=给出了具体做法，并至少有一项可核查的证据（指标、参数、对比结果）\n'
+        '5=做法、数据、取舍都讲清楚了，换成别的候选人也能照着复现\n\n'
+        f'候选人这次回答：\n{_quote_answer(answer)}'
+    )
+    return llm.with_structured_output(
+        AnswerAssessment, method=models.STRUCTURED_METHOD
+    ).invoke(prompt)
+
+
+def _decision_prompt(
+    state: InterviewState, memory_block: str = '', assessment: AnswerAssessment | None = None
+) -> str:
     """构造决策 prompt。
 
     memory_block 为空串时（还没有任何记忆）输出与加记忆之前逐字相同，
@@ -496,6 +543,11 @@ def _decision_prompt(state: InterviewState, memory_block: str = '') -> str:
     covered = state['covered_topics']
     topic_list = '\n'.join(f'{i}. {t}' for i, t in enumerate(topics, 1))
     mem = f'{memory_block}\n\n' if memory_block else ''
+    assess = (
+        f'独立评估的充分度：{assessment.sufficiency}/5，还缺：{assessment.missing}\n\n'
+        if assessment is not None
+        else ''
+    )
     return (
         '你是面试导演，决定面试官下一步动作。\n'
         '动作选项：\n'
@@ -521,6 +573,7 @@ def _decision_prompt(state: InterviewState, memory_block: str = '') -> str:
         '3. 只有在当前话题的考察要求被满足后，才轮换到未覆盖的话题；'
         'topic_index 用清单里的编号\n'
         '4. 话题已基本覆盖且都答得充分时选 end\n\n'
+        f'{assess}'
         f'{mem}'
         f'对话历史：\n{_history_text(state["messages"])}\n\n'
         '现在决定下一步。'
@@ -534,7 +587,6 @@ def decision_node(state: InterviewState) -> dict:
     # 记忆在开场（prepare_node）就检索好存进 state 了，这里不重复检索
     current = state['topics'][state['current_topic'] - 1] if state['current_topic'] else ''
     memory_block = memory.format_block(state.get('memory_lines') or [], topic=current)
-    prompt = _decision_prompt(state, memory_block)
 
     # 硬规则优先：回答明显没展开时不调 LLM。LLM 会把「答不出来」
     # 读成「聊透了」，实测含糊场景的追问率反而低，见 _needs_followup 的注释。
@@ -546,17 +598,36 @@ def decision_node(state: InterviewState) -> dict:
         d = Decision(action='followup')
         logger.info('decision: followup (answer-not-substantive rule)')
     else:
-        llm = models.get_chat_model(temperature=0).with_structured_output(
-            Decision, method=models.STRUCTURED_METHOD
-        )
-        try:
-            d = llm.invoke(prompt, config={'callbacks': models.get_callbacks()})
-            if not isinstance(d, Decision):
+        # 先独立评估充分度，再按分数映射动作：明确的分数直接决定动作，
+        # 只有模糊区间（3 分）或评估失败才交给 LLM 决策。
+        assessment = None
+        if last_answer:
+            try:
+                assessment = _assess_answer(last_answer)
+            except Exception as exc:
+                logger.warning('answer assessment failed: %s', exc)
+
+        if assessment is not None and assessment.sufficiency <= 2:
+            d = Decision(action='followup')
+            logger.info('decision: followup (sufficiency=%d)', assessment.sufficiency)
+        elif assessment is not None and assessment.sufficiency >= 4:
+            # topic_index=0 表示「随便挑一个未覆盖的」，由 sanitize 决定；
+            # 全都覆盖完时会自动转成 end。
+            d = Decision(action='switch_topic', topic_index=0)
+            logger.info('decision: switch_topic (sufficiency=%d)', assessment.sufficiency)
+        else:
+            prompt = _decision_prompt(state, memory_block, assessment)
+            llm = models.get_chat_model(temperature=0).with_structured_output(
+                Decision, method=models.STRUCTURED_METHOD
+            )
+            try:
+                d = llm.invoke(prompt, config={'callbacks': models.get_callbacks()})
+                if not isinstance(d, Decision):
+                    d = None
+            except Exception:
                 d = None
-        except Exception:
-            d = None
-        if d is None:
-            d = Decision(action='switch_topic')
+            if d is None:
+                d = Decision(action='switch_topic')
     d = _sanitize_decision(
         d,
         topics,

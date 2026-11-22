@@ -63,9 +63,16 @@ class FakeLLM:
 
     def with_structured_output(self, schema, **kwargs):
         self.methods.append(kwargs.get("method"))
+        return _Structured(self._pick(schema))
+
+    def _pick(self, schema):
         if schema is agent.InterviewScore:
-            return _Structured(self._score)
-        return _Structured(self._decision)
+            return self._score
+        if schema is agent.AnswerAssessment:
+            # 3 分落在模糊区间，decision_node 会继续走原来的决策调用，
+            # 让这些测试保持验证「决策 → 提问 → 落盘」这条主线。
+            return agent.AnswerAssessment(sufficiency=3, missing="无")
+        return self._decision
 
     def invoke(self, *args, **kwargs):
         return SimpleNamespace(content=self._text, tool_calls=[])
@@ -227,6 +234,8 @@ def test_scoring_failure_falls_back_to_text(monkeypatch, tmp_path):
     def boom(schema, **kwargs):
         if schema is agent.InterviewScore:
             raise RuntimeError("scoring backend down")
+        if schema is agent.AnswerAssessment:
+            return _Structured(agent.AnswerAssessment(sufficiency=3, missing="无"))
         return _Structured(llm._decision)
 
     monkeypatch.setattr(llm, "with_structured_output", boom)
@@ -361,11 +370,16 @@ class _ScriptedDecisionLLM(FakeLLM):
 
     def with_structured_output(self, schema, **kwargs):
         self.methods.append(kwargs.get("method"))
+        return _Structured(self._pick(schema))
+
+    def _pick(self, schema):
+        if schema is agent.AnswerAssessment:
+            return agent.AnswerAssessment(sufficiency=3, missing="无")
         if schema is agent.InterviewScore:
-            return _Structured(self._score)
+            return self._score
         d = self._decisions[min(self._i, len(self._decisions) - 1)]
         self._i += 1
-        return _Structured(d)
+        return d
 
 
 def test_session_dump_records_every_turn(monkeypatch, tmp_path):

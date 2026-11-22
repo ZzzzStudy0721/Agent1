@@ -62,18 +62,42 @@ def test_whitespace_does_not_inflate_length():
 # ---------- 接入 decision_node ----------
 
 
-class _CountingLLM:
-    """记录 invoke 次数；一旦被调用就返回 switch_topic。"""
+class _BoundLLM:
+    """绑定单个输出 schema，模拟 with_structured_output 的返回对象。"""
 
-    def __init__(self):
-        self.calls = 0
-
-    def with_structured_output(self, schema, **kwargs):
-        return self
+    def __init__(self, owner, schema):
+        self.owner = owner
+        self.schema = schema
 
     def invoke(self, *args, **kwargs):
-        self.calls += 1
-        return agent.Decision(action="switch_topic", topic_index=2)
+        return self.owner._answer(self.schema)
+
+
+class _ScriptedLLM:
+    """按请求的 schema 返回预设结果，并记录调用顺序。
+
+    默认充分度 3（模糊区间），此时 decision_node 会再调一次决策 LLM；
+    把 sufficiency 设成 1-2 或 4-5 可以验证「分数明确时省掉决策调用」。
+    """
+
+    def __init__(self, sufficiency=3, decision=None, assess_raises=False):
+        self.assessment = agent.AnswerAssessment(
+            sufficiency=sufficiency, missing="无"
+        )
+        self.decision = decision or agent.Decision(action="switch_topic", topic_index=2)
+        self.assess_raises = assess_raises
+        self.calls = []
+
+    def with_structured_output(self, schema, **kwargs):
+        return _BoundLLM(self, schema)
+
+    def _answer(self, schema):
+        self.calls.append(schema.__name__)
+        if schema is agent.AnswerAssessment:
+            if self.assess_raises:
+                raise RuntimeError("assess boom")
+            return self.assessment
+        return self.decision
 
 
 def _state(answer: str, **over):
@@ -91,30 +115,70 @@ def _state(answer: str, **over):
 
 
 def test_short_answer_bypasses_the_llm(monkeypatch):
-    llm = _CountingLLM()
+    llm = _ScriptedLLM()
     monkeypatch.setattr(agent.models, "get_chat_model", lambda temperature=0: llm)
 
     out = agent.decision_node(_state("用了 YOLOv8。"))
 
     assert out["decision"]["action"] == "followup"
-    assert llm.calls == 0, "命中硬规则时不该调用 LLM"
+    assert llm.calls == [], "命中硬规则时不该调用 LLM"
 
 
-def test_substantive_answer_still_asks_the_llm(monkeypatch):
-    llm = _CountingLLM()
+def test_substantive_answer_assesses_then_decides(monkeypatch):
+    """充分度落在模糊区间（3 分）时，先评估、再把分数交给决策 LLM。"""
+    llm = _ScriptedLLM(sufficiency=3)
     monkeypatch.setattr(agent.models, "get_chat_model", lambda temperature=0: llm)
 
     out = agent.decision_node(
         _state("车辆计数用虚拟检测线算法，配四重过滤，计数误差 3.5% 以内。")
     )
 
-    assert llm.calls == 1
+    assert llm.calls == ["AnswerAssessment", "Decision"]
+    assert out["decision"]["action"] == "switch_topic"
+
+
+def test_low_sufficiency_maps_to_followup_without_decision_call(monkeypatch):
+    for score in (1, 2):
+        llm = _ScriptedLLM(sufficiency=score)
+        monkeypatch.setattr(agent.models, "get_chat_model", lambda **_: llm)
+
+        out = agent.decision_node(
+            _state("车辆计数用虚拟检测线算法，配四重过滤，计数误差 3.5% 以内。")
+        )
+
+        assert out["decision"]["action"] == "followup", score
+        assert llm.calls == ["AnswerAssessment"], score
+
+
+def test_high_sufficiency_maps_to_switch_topic_without_decision_call(monkeypatch):
+    for score in (4, 5):
+        llm = _ScriptedLLM(sufficiency=score)
+        monkeypatch.setattr(agent.models, "get_chat_model", lambda **_: llm)
+
+        out = agent.decision_node(
+            _state("车辆计数用虚拟检测线算法，配四重过滤，计数误差 3.5% 以内。")
+        )
+
+        assert out["decision"]["action"] == "switch_topic", score
+        assert llm.calls == ["AnswerAssessment"], score
+
+
+def test_assessment_failure_falls_back_to_decision_llm(monkeypatch):
+    """评估调用出错不能把面试卡死，退回原来的单次决策。"""
+    llm = _ScriptedLLM(assess_raises=True)
+    monkeypatch.setattr(agent.models, "get_chat_model", lambda temperature=0: llm)
+
+    out = agent.decision_node(
+        _state("车辆计数用虚拟检测线算法，配四重过滤，计数误差 3.5% 以内。")
+    )
+
+    assert llm.calls == ["AnswerAssessment", "Decision"]
     assert out["decision"]["action"] == "switch_topic"
 
 
 def test_hard_rule_still_respects_the_followup_cap(monkeypatch):
     """追问到上限后，硬规则提出的 followup 必须被 sanitize 改写成换话题。"""
-    llm = _CountingLLM()
+    llm = _ScriptedLLM()
     monkeypatch.setattr(agent.models, "get_chat_model", lambda temperature=0: llm)
 
     out = agent.decision_node(
