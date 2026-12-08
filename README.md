@@ -14,7 +14,8 @@
 - **重排精排**：本地 CrossEncoder（bge-reranker-base）对候选精排
 - **流式输出 + 异步服务**：`/chat` 走 SSE 边生成边返回；端点异步 + 检索放线程池（asyncio.to_thread），事件循环不阻塞
 - **Langfuse 追踪**：配置 key 后所有 LLM 调用自动上报 trace（token 成本、延迟）；未配置零开销
-- **对话质量评估（LLM-as-judge）**：三维 rubric（相关性/具体性/深挖引导力）1-5 分带锚点，judge 与生成端异源防偏袒；每条打分必须附一段**逐字引用的对话原文**作为证据锚点，报告会把它拿回原文里程序化回查（编造的引文会被标出来）——分数没法核对，引文可以；决策路由用人工标注比对算准确率；judge 自身有人工抽样一致性验证
+- **对话质量评估（LLM-as-judge）**：三维 rubric（相关性/具体性/深挖引导力）1-5 分带锚点，judge 与生成端异源防偏袒；每条打分必须附一段**逐字引用的对话原文**作为证据锚点，报告会把它拿回原文里程序化回查（编造的引文会被标出来）——分数没法核对，引文可以。judge 本身再与异构模型 GLM-5.3 做跨模型一致性校准：20 条混合样本（12 条真实面试问题 + 8 条负面对照），二次加权 kappa **0.870**（相关性 0.804 / 具体性 0.879 / 深挖引导力 0.908）
+- **决策路由指标与重复测量**：构造 good / vague / evasive 三场景对比追问率与追问饱和率——追问率中位数 45% vs 75%，追问饱和率 17% vs 100%，两项 margin 在 5 次重复运行中全部成立。生成侧 temperature=0.3 使单次结果不可复现，所以评估默认跑 5 次取中位数与跨度，而不是只看一次快照
 - **会话落盘 + 单场评估**：每场面试结束自动把逐轮明细（决策动作、话题、问答原文）存到 `reports/sessions/`；`evaluation/eval_session.py` 可对任意一场真实面试逐轮跑 judge 并出报告。报告先看**决策分布**——追问占比为 0 意味着决策路由没在工作（曾因 structured output 静默失败整场零追问，只有这个指标能看出来）
 - **跨会话记忆**：每场结束后按话题聚合出强弱项（追问撞到 3 轮护栏记弱项、一次问过记强项），复用 `bge-small-zh` + Chroma 独立 collection（`interview_memory`）并按岗位分区。下一场开场检索一次、注入出题与决策 prompt，同话题只保留最近一条（强项自动覆盖旧弱项）。抽取走规则不调 LLM，每场零额外成本；记忆层任何异常都降级为空记忆，不影响面试
 - **引用溯源 + 无出处拒答**：检索层向量相似度门限（0.2）硬约束，搜不到相关内容直接拒答，LLM 无编造空间
@@ -23,7 +24,7 @@
 - **LLM 决策路由**：每轮由 LLM 结构化决策（深挖追问 / 切换话题 / 结束面试），LangGraph 状态机保证流程可控
 - **话题锚点**：从目标岗位 JD + 候选人简历/项目文档抽取 8 个话题锚点，面试围绕锚点自由发挥、不跑题
 - **简历 / JD 上传即用**：面试页可直接上传 PDF、Word(.docx)（表格版式一并提取）、md、txt，提取出的文字先预览确认再作为本场面试的出题依据；上传的简历优先于 data/ 里的历史资料，其余文档继续供证据核实
-- **程序化护栏**：同话题最多追问 3 轮（超限强制切题，代码硬校验）+ 话题覆盖率 + 20 轮上限强制收尾；LLM 决策非法（指向已覆盖话题等）时自动兜底
+- **程序化护栏**：同话题最多追问 3 轮（超限强制切题，代码硬校验）+ 话题覆盖率 + 20 轮上限强制收尾；LLM 决策非法（指向已覆盖话题等）时自动兜底；候选人回答不足 20 字或命中回避话术时由确定性规则强制追问——实测 LLM 会把「答不出来」读成「聊透了」，含糊场景追问率反而更低；充分度另由独立评分调用映射动作，评分与决策解耦避免互相污染
 - **Prompt 注入防护**：候选人回答拼进 prompt 前先中和——折叠换行（轮次靠换行分隔，候选人内容里没有换行，就伪造不出新的一轮「面试官: ...」）、转义角色前缀、超长截断；命中「忽略以上指令」等特征时记日志
 - **证据核实**：复盘时检索知识库比对回答中的硬事实（只核含数字/指标的声明，宁可漏报不可错报），与简历/论文矛盾处直接指出
 - **Tool Calling**：复盘报告导出封装为 LangChain Tool（JSON Schema 定义），由 LLM 自主决定调用
@@ -165,12 +166,14 @@ langgraph dev          # 中文 Windows 用 dev.bat，或先 set PYTHONUTF8=1
 pytest tests/                     # 一键全跑；无 DEEPSEEK_API_KEY 时自动跳过 live 测试
 pytest tests/ -m "not live"       # 只跑不依赖 API key 的纯逻辑测试
 python tests/eval_retrieval.py    # 四模式消融评估（单独跑）
-python evaluation/eval_judge.py   # 对话质量评估：三场景面试 + LLM-as-judge 跑分（单独跑）
+python evaluation/eval_judge.py   # 对话质量评估：三场景面试 + LLM-as-judge 跑分，默认重复 5 次（单独跑）
 python evaluation/eval_session.py # 单场真实面试评估：读落盘的会话明细 + judge 跑分（单独跑）
+python evaluation/route_repeat.py # 决策路由重复测量：三场景 × N 次，输出中位数与跨度（单独跑）
+python evaluation/judge_calibration.py # judge 跨模型一致性校准：与第二评审比对照二次加权 kappa（单独跑）
 python memory.py                  # 回填历史会话为记忆条目（冷启动跑一次，重复跑会跳过已回填场次）
 ```
 
-CI：`.github/workflows/tests.yml`，push 后 GitHub Actions 自动跑（无 key 跑纯逻辑套件，配 `DEEPSEEK_API_KEY` secret 后连 live 测试一起跑）。
+CI：`.github/workflows/tests.yml`，push 后 GitHub Actions 自动跑（无 key 跑 167 条纯逻辑用例，配 `DEEPSEEK_API_KEY` secret 后连 live 测试一起跑）。
 
 ## 项目结构
 
@@ -178,7 +181,7 @@ CI：`.github/workflows/tests.yml`，push 后 GitHub Actions 自动跑（无 key
 ├── app.py            # RAG 问答：加载→切分→向量化→混合检索→重排→拒答→生成
 ├── retrieval.py      # BM25 索引、RRF 融合、CrossEncoder 重排
 ├── agent.py            # LangGraph 面试状态机 + LLM 决策路由 + 话题锚点 + 证据核实 + Tool
-memory.py         # 跨会话记忆：话题级强弱项抽取、写入、按岗位检索（复用 Chroma）
+├── memory.py         # 跨会话记忆：话题级强弱项抽取、写入、按岗位检索（复用 Chroma）
 ├── langgraph_app.py  # Harness 入口：暴露打好的循环图给 langgraph dev
 ├── langgraph.json    # LangGraph CLI 配置（graphs / env）
 ├── dev.bat           # Windows 一键启动 Harness（含 PYTHONUTF8）
@@ -186,7 +189,7 @@ memory.py         # 跨会话记忆：话题级强弱项抽取、写入、按岗
 ├── settings.py       # pydantic-settings 集中配置，缺 key 启动即报错
 ├── api.py            # FastAPI 服务层（/chat SSE 流式、/upload）
 ├── ui.py             # Streamlit 界面（问答 + 模拟面试）
-├── evaluation/       # 对话质量评估（LLM-as-judge 跑分 + 路由标注模板 + 单场评估 + 报告）
+├── evaluation/       # 对话质量评估（LLM-as-judge 跑分 + 跨模型校准 + 决策路由重复测量 + 单场评估 + 报告）
 ├── reports/          # 每场面试的报告、成绩历史与会话明细（gitignore）
 ├── data/             # 知识库（gitignore）
 ├── tests/            # 测试脚本 + 23 题测试集
