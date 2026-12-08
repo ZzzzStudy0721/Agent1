@@ -173,7 +173,7 @@ python evaluation/judge_calibration.py # judge 跨模型一致性校准：与第
 python memory.py                  # 回填历史会话为记忆条目（冷启动跑一次，重复跑会跳过已回填场次）
 ```
 
-CI：`.github/workflows/tests.yml`，push 后 GitHub Actions 自动跑（无 key 跑 167 条纯逻辑用例，配 `DEEPSEEK_API_KEY` secret 后连 live 测试一起跑）。
+CI：`.github/workflows/tests.yml`，push 后 GitHub Actions 自动跑（无 key 跑 166 条纯逻辑用例，配 `DEEPSEEK_API_KEY` secret 后连 live 测试一起跑）。
 
 ## 项目结构
 
