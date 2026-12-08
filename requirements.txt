@@ -19,4 +19,6 @@ pydantic
 pydantic-settings
 pytest
 langfuse
-fpdf
+pypdf
+python-docx
+fpdf2

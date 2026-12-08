@@ -10,6 +10,8 @@ run `python -c "import models; print(models.get_chat_model().invoke('你好'))"`
 import os
 import sys
 
+import pytest
+
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE_DIR)
 
@@ -73,6 +75,10 @@ def test_callbacks_enabled_with_langfuse_key():
     _clean_env()
 
 
+@pytest.mark.skipif(
+    not os.environ.get("DEEPSEEK_API_KEY"),
+    reason="DEEPSEEK_API_KEY not set — ChatDeepSeek refuses to construct without it",
+)
 def test_default_is_deepseek():
     _clean_env()
     # override whatever .env configures (GLM etc.) so the default branch runs
