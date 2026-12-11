@@ -2,22 +2,23 @@
 
 面向求职者的 AI 面试陪练工具：上传简历 / 项目文档 / 目标岗位 JD，AI 模拟面试官自由对话、即兴追问、复盘点评，且所有提问与点评均有原文依据、绝不编造。
 
-纯 Python 单机轻量实现，无 Docker / 数据库依赖。
+支持纯 Python 本地轻量运行，也提供完整 `Dockerfile` + `docker-compose.yml` 容器化部署、多租户数据隔离与接口治理。
 
 ## 技术栈
 
-`LangChain` · `LangGraph` · `LangGraph CLI (Harness)` · `ChromaDB` · `FastAPI` · `Streamlit` · 多后端可切换（DeepSeek 实测默认 + OpenAI 兼容端点接 GLM 等国内模型）· `BM25 + RRF` · `CrossEncoder 重排` · 本地 `bge-small-zh-v1.5` embedding
+`LangChain` · `LangGraph (SqliteSaver 持久化)` · `LangGraph CLI (Harness)` · `ChromaDB` · `FastAPI` · `Streamlit` · `Docker Compose` · 多后端可切换（DeepSeek 实测默认 + OpenAI 兼容端点接 GLM 等国内模型）· `BM25 + RRF` · `CrossEncoder 重排` · 本地 `bge-small-zh-v1.5` embedding
 
 ## 核心特性
 
 - **混合检索**：BM25 关键词召回 + 向量语义召回，RRF（k=60）融合排序
 - **重排精排**：本地 CrossEncoder（bge-reranker-base）对候选精排
-- **流式输出 + 异步服务**：`/chat` 走 SSE 边生成边返回；端点异步 + 检索放线程池（asyncio.to_thread），事件循环不阻塞
+- **流式输出 + 生产级接口治理**：`/chat` 走 SSE 边生成边返回；支持 `X-API-Key` 常量时间鉴权、按客户端 IP 滑动窗口限流（`429 Retry-After`）、上传文件大小上限校验（`413`）、`/health` 健康探针，以及检索超时（`504`）+ 上游 LLM 三态熔断器（`closed → open → half_open`）与本地拒答优雅降级
+- **多租户隔离 + 单文档增量索引**：支持通过 `X-Tenant-ID` 隔离物理文档目录、Chroma collection、BM25 内存索引、面试历史与跨会话记忆（重型 Embedding/Reranker 权重全局共享一份）；基于文档短 SHA-256 指纹做单文档增量 `upsert`（未改动文件幂等跳过零重算，彻底告别 `delete_collection` 全量重建）及 `DELETE /documents/{filename}` 精确删除
 - **Langfuse 追踪**：配置 key 后所有 LLM 调用自动上报 trace（token 成本、延迟）；未配置零开销
 - **对话质量评估（LLM-as-judge）**：三维 rubric（相关性/具体性/深挖引导力）1-5 分带锚点，judge 与生成端异源防偏袒；每条打分必须附一段**逐字引用的对话原文**作为证据锚点，报告会把它拿回原文里程序化回查（编造的引文会被标出来）——分数没法核对，引文可以。judge 本身再与异构模型 GLM-5.3 做跨模型一致性校准：20 条混合样本（12 条真实面试问题 + 8 条负面对照），二次加权 kappa **0.870**（相关性 0.804 / 具体性 0.879 / 深挖引导力 0.908）
 - **决策路由指标与重复测量**：构造 good / vague / evasive 三场景对比追问率与追问饱和率——追问率中位数 45% vs 75%，追问饱和率 17% vs 100%，两项 margin 在 5 次重复运行中全部成立。生成侧 temperature=0.3 使单次结果不可复现，所以评估默认跑 5 次取中位数与跨度，而不是只看一次快照
 - **会话落盘 + 单场评估**：每场面试结束自动把逐轮明细（决策动作、话题、问答原文）存到 `reports/sessions/`；`evaluation/eval_session.py` 可对任意一场真实面试逐轮跑 judge 并出报告。报告先看**决策分布**——追问占比为 0 意味着决策路由没在工作（曾因 structured output 静默失败整场零追问，只有这个指标能看出来）
-- **跨会话记忆**：每场结束后按话题聚合出强弱项（追问撞到 3 轮护栏记弱项、一次问过记强项），复用 `bge-small-zh` + Chroma 独立 collection（`interview_memory`）并按岗位分区。下一场开场检索一次、注入出题与决策 prompt，同话题只保留最近一条（强项自动覆盖旧弱项）。抽取走规则不调 LLM，每场零额外成本；记忆层任何异常都降级为空记忆，不影响面试
+- **跨会话记忆 + 固定 8 类目话题归一化**：从 JD + 简历抽取的话题锚点统一收敛至固定 8 大类目（`检索架构`、`Agent编排`、`评估与质量`、`工程与运维`、`视觉与算法`、`后端与全栈`、`AI辅助开发`、`综合与规划`），消除 LLM 自由起名导致的跨场话题漂移。每场结束后按归一化类目聚合强弱项（追问撞到 3 轮护栏记弱项、一次问过记强项），写入 Chroma `interview_memory` 并按租户 + 岗位分区；下一场同归属类目只保留最新一条（新强项稳定覆盖旧弱项）。抽取走规则不调 LLM，零额外成本；异常自动降级为空记忆
 - **引用溯源 + 无出处拒答**：检索层向量相似度门限（0.2）硬约束，搜不到相关内容直接拒答，LLM 无编造空间
 - **LangGraph Harness 调试**：`langgraph dev` 一条命令起本地服务 + 网页调试 UI（无需自研前端），图内 `interrupt()` 驱动多轮对话、平台按 thread 托管状态，每轮的 state / 决策路由 / 消息流都可在 UI 里逐步回放
 - **自由对话式面试官**：无固定题单，面试官即兴提问 + 深入追问，最接近真人面试
@@ -79,7 +80,7 @@ START → 话题锚点准备 → 问候语 → interrupt（等候选人回答）
                                         └──→ 复盘打分 → 报告导出 → END
 ```
 
-循环由 `interrupt()` 驱动：每轮结束图挂起等用户回答，由 checkpointer 按 thread 持久化状态——`langgraph dev` 下由平台托管，本地 CLI / Streamlit 用 `MemorySaver`。子图单独编译成 DAG，供离线评估脚本按「每轮 invoke 一次」的方式复用。
+循环由 `interrupt()` 驱动：每轮结束图挂起等用户回答，由 `get_checkpointer()` 按 thread 持久化状态——优先使用 `SqliteSaver` 落盘到 `data/checkpoints.sqlite`（进程重启不丢会话），未安装 SQLite 扩展时自动优雅降级为 `MemorySaver`。子图单独编译成 DAG，供离线评估脚本按「每轮 invoke 一次」的方式复用。
 
 ## 消融实验（自建 23 题测试集）
 
@@ -123,6 +124,18 @@ LANGFUSE_SECRET_KEY=sk-lf-xxx
 LANGFUSE_HOST=https://cloud.langfuse.com
 ```
 
+可选：生产加固与容错配置（均在 `settings.py` 有安全默认值，留空即保持本地零配置开发体验）：
+
+```
+API_KEY=your-secret-key          # 非空时开启 X-API-Key 请求头鉴权
+RATE_LIMIT_RPM=60                # 每 IP 每分钟请求上限（0 = 关闭）
+MAX_UPLOAD_BYTES=10485760        # 单文件上传大小上限（默认 10MB）
+RETRIEVAL_TIMEOUT_SEC=15         # 检索超时阈值（超限返回 504）
+LLM_STREAM_TIMEOUT_SEC=45        # 流式生成总超时阈值
+CB_FAILURE_THRESHOLD=3           # 连续失败触发上游 LLM 熔断的阈值
+CB_RECOVERY_SEC=30               # 熔断冷却恢复窗口（秒）
+```
+
 ### 3. 准备知识库
 
 将简历 / 项目文档 / 目标 JD 的 `.md` 或 `.txt` 文件放入 `data/` 目录（该目录已 gitignore，不会上传 GitHub）。
@@ -160,6 +173,14 @@ langgraph dev          # 中文 Windows 用 dev.bat，或先 set PYTHONUTF8=1
 
 > 中文 Windows 注意：必须设置 `PYTHONUTF8=1`（`dev.bat` 已内置），否则 langgraph-api 会用 GBK 读取内置配置直接崩溃。
 
+**E. Docker 容器化一键部署**（含 `/health` 探针与持久化卷挂载）：
+
+```bash
+docker compose up -d --build
+```
+
+启动后 FastAPI 服务监听 `http://127.0.0.1:8000`（健康检查 `GET /health`），Streamlit 界面在 `api` 健康就绪后自动监听 `http://127.0.0.1:8501`。
+
 ### 5. 测试
 
 ```bash
@@ -173,7 +194,7 @@ python evaluation/judge_calibration.py # judge 跨模型一致性校准：与第
 python memory.py                  # 回填历史会话为记忆条目（冷启动跑一次，重复跑会跳过已回填场次）
 ```
 
-CI：`.github/workflows/tests.yml`，push 后 GitHub Actions 自动跑（无 key 跑 166 条纯逻辑用例，配 `DEEPSEEK_API_KEY` secret 后连 live 测试一起跑）。
+CI：`.github/workflows/tests.yml`，push 后 GitHub Actions 自动跑（共 201 条测试用例；无 key 自动跑 186 条纯逻辑与架构用例，配 `DEEPSEEK_API_KEY` secret 后连 live 测试一起全跑）。
 
 ## 项目结构
 

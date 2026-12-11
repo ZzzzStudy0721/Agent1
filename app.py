@@ -4,9 +4,11 @@
 直接把它们挂成 LangGraph 节点，无需重写。
 """
 
+import hashlib
 import io
 import logging
 import os
+import re
 import sys
 import time
 
@@ -37,6 +39,8 @@ DATA_DIR = os.path.join(BASE_DIR, 'data')
 DB_DIR = os.path.join(BASE_DIR, 'chroma_db')
 TOP_K = 4
 COLLECTION = 'kb_full'
+DEFAULT_TENANT = 'default'
+_TENANT_RE = re.compile(r'^[a-zA-Z0-9_-]{1,64}$')
 # 护栏：最高向量相似度低于该值时就拒答。
 # 2026-09-02 实测（8 个样本）：相关的 0.283~0.656，不相关的 0.011~0.127。
 # 没有采用 rerank 分数：英文预训练的 bge-reranker-base 在中文口语化
@@ -47,15 +51,74 @@ REFUSAL = '知识库中没有相关信息，无法回答。'
 logger = logging.getLogger(__name__)
 
 
-def load_and_chunk(data_dir: str = DATA_DIR) -> list:
-    """加载 data/ 下所有 md/txt/pdf 文件，并切分成带重叠的 chunk。"""
+def validate_tenant_id(tenant_id: str | None) -> str:
+    """校验并规范化租户 ID；空值归入 default，非法字符（防路径穿越）抛 ValueError。"""
+    if tenant_id is None or not tenant_id.strip():
+        return DEFAULT_TENANT
+    tid = tenant_id.strip()
+    if not _TENANT_RE.match(tid):
+        raise ValueError(f'非法 tenant_id {tid!r}（仅允许 1-64 位字母、数字、下划线、连字符）')
+    return tid
+
+
+def get_tenant_data_dir(tenant_id: str = DEFAULT_TENANT, base_dir: str | None = None) -> str:
+    """获取租户隔离的数据目录；default 租户保持原 data/ 目录以兼容单机模式。"""
+    tid = validate_tenant_id(tenant_id)
+    root = base_dir if base_dir is not None else DATA_DIR
+    if tid == DEFAULT_TENANT:
+        return root
+    return os.path.join(root, 'tenants', tid)
+
+
+def get_tenant_collection(tenant_id: str = DEFAULT_TENANT) -> str:
+    """获取租户对应的 Chroma collection 名（满足 Chroma 3~63 字符命名规范）。"""
+    tid = validate_tenant_id(tenant_id)
+    if tid == DEFAULT_TENANT:
+        return COLLECTION
+    name = f'{COLLECTION}__{tid}'
+    if len(name) <= 63:
+        return name
+    digest = hashlib.sha256(tid.encode('utf-8')).hexdigest()[:12]
+    return f'{COLLECTION}__{tid[:36]}_{digest}'
+
+
+def compute_content_hash(text: str) -> str:
+    """计算文档文本的短 SHA-256 指纹，用于增量索引幂等跳过。"""
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]
+
+
+def chunk_document(
+    text: str, source: str, tenant_id: str = DEFAULT_TENANT
+) -> tuple[list[Document], list[str], str]:
+    """将单篇文档切分为 chunk，并生成确定性 chunk ID 与内容哈希。"""
+    tid = validate_tenant_id(tenant_id)
+    content_hash = compute_content_hash(text)
     splitter = RecursiveCharacterTextSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
+    base_doc = Document(
+        page_content=text,
+        metadata={'source': source, 'tenant_id': tid, 'content_hash': content_hash},
+    )
+    chunks = splitter.split_documents([base_doc])
+    chunk_ids = [f'{tid}:{source}:{idx}' for idx in range(len(chunks))]
+    return chunks, chunk_ids, content_hash
+
+
+def load_and_chunk(
+    data_dir: str | None = None, tenant_id: str = DEFAULT_TENANT
+) -> list:
+    """加载指定目录下所有 md/txt/pdf 文件，并切分成带重叠与哈希元数据的 chunk。"""
+    tid = validate_tenant_id(tenant_id)
+    target_dir = data_dir if data_dir is not None else get_tenant_data_dir(tid)
+    if not os.path.isdir(target_dir):
+        return []
     chunks = []
-    for name in sorted(os.listdir(data_dir)):
-        path = os.path.join(data_dir, name)
+    for name in sorted(os.listdir(target_dir)):
+        path = os.path.join(target_dir, name)
+        if not os.path.isfile(path):
+            continue
         if name.endswith(('.md', '.txt')):
             with open(path, encoding='utf-8') as f:
-                doc = Document(page_content=f.read(), metadata={'source': name})
+                text = f.read()
         elif name.endswith('.pdf'):
             from pypdf import PdfReader
 
@@ -64,10 +127,10 @@ def load_and_chunk(data_dir: str = DATA_DIR) -> list:
             if not text.strip():
                 logger.warning(f'{name}: no text extracted (scanned PDF?), skipped')
                 continue
-            doc = Document(page_content=text, metadata={'source': name})
         else:
             continue
-        chunks.extend(splitter.split_documents([doc]))
+        doc_chunks, _, _ = chunk_document(text, source=name, tenant_id=tid)
+        chunks.extend(doc_chunks)
     return chunks
 
 
@@ -111,29 +174,119 @@ def extract_text(source, filename: str) -> str:
     return text
 
 
-def rebuild_index() -> int:
-    """基于 data/ 重建持久化的向量库；返回 chunk 数量。
-
-    在上传文件之后调用，这样新文档既能被问答流程检索到，
-    也能被面试证据检查检索到。
-    """
-    embeddings = HuggingFaceEmbeddings(model_name=EMBED_MODEL)
-    chunks = load_and_chunk()
-    existing = Chroma(
+def open_vectorstore(
+    embeddings,
+    tenant_id: str = DEFAULT_TENANT,
+    collection_name: str | None = None,
+    persist_directory: str | None = None,
+) -> Chroma:
+    """打开（或自动创建）指定租户的 Chroma collection，绝不销毁已有句柄。"""
+    coll = collection_name or get_tenant_collection(tenant_id)
+    db_dir = persist_directory if persist_directory is not None else DB_DIR
+    return Chroma(
         embedding_function=embeddings,
-        persist_directory=DB_DIR,
-        collection_name=COLLECTION,
+        persist_directory=db_dir,
+        collection_name=coll,
     )
-    try:
-        existing.delete_collection()
-    except Exception:
-        pass
-    build_vectorstore(chunks, embeddings, collection_name=COLLECTION)
+
+
+def upsert_document(
+    store: Chroma, text: str, source: str, tenant_id: str = DEFAULT_TENANT
+) -> dict:
+    """按单篇文档增量更新向量库（幂等跳过未改动文档，杜绝 delete_collection 全量重建）。"""
+    tid = validate_tenant_id(tenant_id)
+    chunks, chunk_ids, content_hash = chunk_document(text, source=source, tenant_id=tid)
+    existing = store.get(where={'source': source}, include=['metadatas'])
+    existing_ids = existing.get('ids') or []
+    existing_metas = existing.get('metadatas') or []
+
+    if (
+        existing_ids
+        and len(existing_ids) == len(chunks)
+        and all((m or {}).get('content_hash') == content_hash for m in existing_metas)
+    ):
+        return {
+            'status': 'unchanged',
+            'chunks': len(chunks),
+            'added': 0,
+            'deleted': 0,
+            'doc_chunks': chunks,
+        }
+
+    if existing_ids:
+        store.delete(ids=existing_ids)
+    if chunks:
+        store.add_documents(chunks, ids=chunk_ids)
+
+    return {
+        'status': 'updated' if existing_ids else 'created',
+        'chunks': len(chunks),
+        'added': len(chunks),
+        'deleted': len(existing_ids),
+        'doc_chunks': chunks,
+    }
+
+
+def sync_directory(
+    store: Chroma, data_dir: str | None = None, tenant_id: str = DEFAULT_TENANT
+) -> list[Document]:
+    """将磁盘目录与 Chroma collection 做增量对齐：跳过未变文件、更新变更文件、清理已删文件。"""
+    tid = validate_tenant_id(tenant_id)
+    target_dir = data_dir if data_dir is not None else get_tenant_data_dir(tid)
+    disk_texts: dict[str, str] = {}
+    if os.path.isdir(target_dir):
+        for name in sorted(os.listdir(target_dir)):
+            path = os.path.join(target_dir, name)
+            if not os.path.isfile(path):
+                continue
+            if name.endswith(('.md', '.txt')):
+                with open(path, encoding='utf-8') as f:
+                    text = f.read()
+                if text.strip():
+                    disk_texts[name] = text
+            elif name.endswith('.pdf'):
+                from pypdf import PdfReader
+
+                reader = PdfReader(path)
+                text = '\n'.join((page.extract_text() or '') for page in reader.pages)
+                if not text.strip():
+                    logger.warning(f'{name}: no text extracted (scanned PDF?), skipped')
+                    continue
+                disk_texts[name] = text
+
+    # 清理磁盘上已删除文档在向量库中的残留 chunk
+    existing = store.get(include=['metadatas'])
+    stale_ids = [
+        cid
+        for cid, meta in zip(existing.get('ids') or [], existing.get('metadatas') or [])
+        if (meta or {}).get('source') not in disk_texts
+    ]
+    if stale_ids:
+        store.delete(ids=stale_ids)
+
+    all_chunks: list[Document] = []
+    for name, text in disk_texts.items():
+        res = upsert_document(store, text, source=name, tenant_id=tid)
+        all_chunks.extend(res['doc_chunks'])
+    return all_chunks
+
+
+def rebuild_index(tenant_id: str = DEFAULT_TENANT) -> int:
+    """增量同步持久化向量库（保留函数名兼容旧调用方，内部已废除 delete_collection）。"""
+    embeddings = HuggingFaceEmbeddings(model_name=EMBED_MODEL)
+    store = open_vectorstore(embeddings, tenant_id=tenant_id)
+    chunks = sync_directory(store, tenant_id=tenant_id)
     return len(chunks)
 
 
 def build_vectorstore(chunks: list, embeddings, collection_name: str = 'langchain') -> Chroma:
-    """用本地 bge-small-zh 对 chunk 做 embedding，并持久化到 ChromaDB。"""
+    """用本地 bge-small-zh 对 chunk 做 embedding，并持久化到 ChromaDB（支持空列表初始化）。"""
+    if not chunks:
+        return Chroma(
+            embedding_function=embeddings,
+            persist_directory=DB_DIR,
+            collection_name=collection_name,
+        )
     return Chroma.from_documents(
         chunks, embeddings, persist_directory=DB_DIR, collection_name=collection_name
     )

@@ -104,16 +104,16 @@ GREETING = (
 # 当用户持续向一个已结束的面试 thread 发消息时展示。
 FINISHED_NOTE = '本次面试已结束，复盘报告见上方。如需重新开始，请在调试界面新建一个 Thread。'
 
-# 当 data/ 为空或话题抽取失败时的兜底话题锚点。
+# 当 data/ 为空或话题抽取失败时的兜底话题锚点（与 memory.TOPIC_CATEGORIES 固定 8 大类目一一对齐）。
 DEFAULT_TOPICS = [
-    '毕设项目深挖：车辆检测与计数的技术细节',
-    '模型选型：为什么选 YOLOv8n、对比实验怎么做的',
-    '工程落地：系统架构、性能与部署方案',
-    'AI 协作经验：如何用 AI 辅助开发、Vibe Coding 流程',
-    '项目难点：遇到的最大挑战与解决思路',
-    '技术视野：对 RAG、Agent 等新技术的理解',
-    '学习能力：转方向与快速上手新技术的经历',
-    '职业规划：求职方向与个人定位',
+    '检索架构：BM25 与向量混合检索、RRF 融合与重排设计',
+    'Agent编排：LangGraph 状态机、决策路由与程序护栏机制',
+    '评估与质量：LLM-as-judge 评测指标设计与消融实验验证',
+    '工程与运维：可观测性追踪、自动化测试 CI 与容器化部署',
+    '视觉与算法：YOLOv8n 模型选型优化与 DeepSORT 多目标跟踪',
+    '后端与全栈：FastAPI 接口治理、多租户隔离与前后端交互',
+    'AI辅助开发：契约驱动 Vibe Coding 落地流程与纠错实践',
+    '综合与规划：项目核心难点复盘、学习迁移能力与职业定位',
 ]
 
 
@@ -179,7 +179,7 @@ class InterviewState(TypedDict):
     # add_messages（而非普通 append）：把 Harness UI 发来的 dict
     # 在进入状态时规范化为 HumanMessage/AIMessage 对象。
     messages: Annotated[list, add_messages]
-    topics: list  # 话题锚点，例如 "毕设深挖：车辆检测与计数的技术细节"
+    topics: list  # 话题锚点，例如 "检索架构：BM25 与向量混合检索设计"
     covered_topics: list  # 已完成话题的 1-based 编号（由程序维护）
     current_topic: int  # 当前话题的 1-based 编号，0 = 还没有
     topic_round_count: int  # 当前话题已追问的轮数（由程序维护）
@@ -190,61 +190,77 @@ class InterviewState(TypedDict):
     finished: bool
     score: dict  # 复盘的 InterviewScore.model_dump()，未结束/评分失败时为空
     memory_lines: list  # 开场检索到的跨会话记忆（memory.recall 的返回值），供决策节点读
+    tenant_id: str  # 租户标识（默认 default），隔离知识库、历史记录与跨会话记忆
 
 
 @tool
-def export_report(filename: str, content: str) -> str:
-    """把面试复盘报告导出为 reports/ 下的 markdown 文件。
+def export_report(
+    filename: str, content: str, tenant_id: str = app.DEFAULT_TENANT
+) -> str:
+    """把面试复盘报告导出为对应租户 reports 目录下的 markdown 文件。
 
     Args:
         filename: 报告文件名，例如 interview_report.md
         content: 报告的完整 markdown 内容
+        tenant_id: 租户 ID（默认 default）
     """
-    os.makedirs(REPORTS_DIR, exist_ok=True)
-    path = os.path.join(REPORTS_DIR, filename)
+    tid = app.validate_tenant_id(tenant_id)
+    safe_name = os.path.basename(filename) or 'interview_report.md'
+    target_dir = (
+        REPORTS_DIR
+        if tid == app.DEFAULT_TENANT
+        else os.path.join(REPORTS_DIR, 'tenants', tid)
+    )
+    os.makedirs(target_dir, exist_ok=True)
+    path = os.path.join(target_dir, safe_name)
     with open(path, 'w', encoding='utf-8') as f:
         f.write(content)
     return f'报告已保存到 {path}'
 
 
-_checker = None  # 用于证据核验的检索流水线，懒加载
+_checker = None  # 兼容单机测试哨兵（reset_checker 置为 None 时一并清空多租户缓存）
+_checker_shared = None  # 全局共享 (embeddings, reranker)
+_tenant_checkers: dict[str, tuple] = {}  # tenant_id -> (store, bm25)
 
 
 def reset_checker() -> None:
-    """丢弃缓存的流水线 —— 在向量索引重建之后调用。
-
-    缓存的 Chroma 句柄指向的 collection 会被重建操作删除，
-    不丢弃它的话，证据核验会静默地查询一个过期/已失效的 collection。
-    """
+    """丢弃缓存的证据核验流水线（兼容旧单测，同时清理全部租户索引缓存）。"""
     global _checker
     _checker = None
+    _tenant_checkers.clear()
 
 
-def _get_checker():
-    """每个进程懒加载构建一次 (vectorstore, bm25, reranker) 流水线。"""
-    global _checker
-    if _checker is not None:
+def _get_checker(tenant_id: str = app.DEFAULT_TENANT):
+    """按租户获取证据核验检索流水线 (vectorstore, bm25, reranker)，重型模型全局共享。"""
+    global _checker, _checker_shared
+    tid = app.validate_tenant_id(tenant_id)
+    if _checker is None and _tenant_checkers:
+        _tenant_checkers.clear()
+    if _checker is not None and tid == app.DEFAULT_TENANT and tid not in _tenant_checkers:
         return _checker
-    embeddings = HuggingFaceEmbeddings(model_name=app.EMBED_MODEL)
-    chunks = app.load_and_chunk()
-    try:
-        store = Chroma(
-            embedding_function=embeddings,
-            persist_directory=app.DB_DIR,
-            collection_name=app.COLLECTION,
+    if _checker_shared is None:
+        _checker_shared = (
+            HuggingFaceEmbeddings(model_name=app.EMBED_MODEL),
+            retrieval.Reranker(),
         )
-    except Exception:
-        store = app.build_vectorstore(chunks, embeddings, collection_name=app.COLLECTION)
-    _checker = (store, retrieval.BM25Index(chunks), retrieval.Reranker())
-    return _checker
+    embeddings, reranker = _checker_shared
+    if tid not in _tenant_checkers:
+        store = app.open_vectorstore(embeddings, tenant_id=tid)
+        chunks = app.sync_directory(store, tenant_id=tid)
+        _tenant_checkers[tid] = (store, retrieval.BM25Index(chunks))
+    store, bm25 = _tenant_checkers[tid]
+    result = (store, bm25, reranker)
+    if tid == app.DEFAULT_TENANT or _checker is None:
+        _checker = result
+    return result
 
 
-def verify_answer(answer: str) -> str:
-    """把回答与简历/论文做事实核对（WBS 4.5，降级版）。
+def verify_answer(answer: str, tenant_id: str = app.DEFAULT_TENANT) -> str:
+    """把回答与指定租户的简历/论文做事实核对（WBS 4.5，降级版）。
 
     返回冲突说明行，或 "无冲突"。
     """
-    store, bm25, reranker = _get_checker()
+    store, bm25, reranker = _get_checker(tenant_id=tenant_id)
     v = store.similarity_search(answer, k=retrieval.CANDIDATE_K)
     b = bm25.search(answer, top_k=retrieval.CANDIDATE_K)
     fused = retrieval.rrf_fusion(v, b, top_k=retrieval.CANDIDATE_K)
@@ -269,48 +285,70 @@ def verify_answer(answer: str) -> str:
 # ---------------- 知识库加载与话题抽取 ----------------
 
 
-def save_uploaded_doc(text: str, kind: str, data_dir: str = DATA_DIR) -> str:
-    """把上传的简历 / JD 持久化为专用的面试输入。
+def _resolve_data_dir(
+    data_dir: str | None = None, tenant_id: str = app.DEFAULT_TENANT
+) -> str:
+    if data_dir is not None:
+        return data_dir
+    return app.get_tenant_data_dir(tenant_id, base_dir=DATA_DIR)
+
+
+def save_uploaded_doc(
+    text: str,
+    kind: str,
+    data_dir: str | None = None,
+    tenant_id: str = app.DEFAULT_TENANT,
+) -> str:
+    """把上传的简历 / JD 持久化为对应租户专用的面试输入。
 
     `kind` 为 'resume' 或 'jd'。以 .md 存储，这样现有的加载器和
     向量索引无需额外改动就能读取。返回写入的路径。
     """
     if kind not in ('resume', 'jd'):
         raise ValueError(f'unknown kind: {kind}')
-    os.makedirs(data_dir, exist_ok=True)
-    path = os.path.join(data_dir, UPLOADED_RESUME if kind == 'resume' else UPLOADED_JD)
+    target_dir = _resolve_data_dir(data_dir, tenant_id)
+    os.makedirs(target_dir, exist_ok=True)
+    path = os.path.join(target_dir, UPLOADED_RESUME if kind == 'resume' else UPLOADED_JD)
     with open(path, 'w', encoding='utf-8') as f:
         f.write(text)
     return path
 
 
-def load_jd(data_dir: str = DATA_DIR) -> str | None:
-    """若上传的 JD 存在则读取它，否则读取 data/ 中第一个文件名含 *JD* 的文件。"""
-    uploaded = os.path.join(data_dir, UPLOADED_JD)
+def load_jd(
+    data_dir: str | None = None, tenant_id: str = app.DEFAULT_TENANT
+) -> str | None:
+    """若上传的 JD 存在则读取它，否则读取租户 data 目录中第一个文件名含 *JD* 的文件。"""
+    target_dir = _resolve_data_dir(data_dir, tenant_id)
+    uploaded = os.path.join(target_dir, UPLOADED_JD)
     if os.path.isfile(uploaded):
         with open(uploaded, encoding='utf-8') as f:
             return f.read()
-    if not os.path.isdir(data_dir):
+    if not os.path.isdir(target_dir):
         return None
-    for name in sorted(os.listdir(data_dir)):
+    for name in sorted(os.listdir(target_dir)):
         if 'JD' in name and name.endswith(('.md', '.txt')):
-            with open(os.path.join(data_dir, name), encoding='utf-8') as f:
+            with open(os.path.join(target_dir, name), encoding='utf-8') as f:
                 return f.read()
     return None
 
 
-def load_resume(data_dir: str = DATA_DIR, max_chars: int = 8000) -> str:
-    """若上传的简历存在则读取它，否则读取 data/ 中所有非 JD 文件。"""
-    uploaded = os.path.join(data_dir, UPLOADED_RESUME)
+def load_resume(
+    data_dir: str | None = None,
+    max_chars: int = 8000,
+    tenant_id: str = app.DEFAULT_TENANT,
+) -> str:
+    """若上传的简历存在则读取它，否则读取租户 data 目录中所有非 JD 文件。"""
+    target_dir = _resolve_data_dir(data_dir, tenant_id)
+    uploaded = os.path.join(target_dir, UPLOADED_RESUME)
     if os.path.isfile(uploaded):
         with open(uploaded, encoding='utf-8') as f:
             return f.read()[:max_chars]
-    if not os.path.isdir(data_dir):
+    if not os.path.isdir(target_dir):
         return ''
     parts = []
-    for name in sorted(os.listdir(data_dir)):
+    for name in sorted(os.listdir(target_dir)):
         if 'JD' not in name and name.endswith(('.md', '.txt')):
-            with open(os.path.join(data_dir, name), encoding='utf-8') as f:
+            with open(os.path.join(target_dir, name), encoding='utf-8') as f:
                 parts.append(f.read())
     return '\n\n'.join(parts)[:max_chars]
 
@@ -330,38 +368,49 @@ def parse_topics(text: str) -> list:
     return topics
 
 
+def normalize_topics(raw_topics: list[str], n: int = 8) -> list[str]:
+    """将解析出的话题锚点归一化到固定 8 大类目，按类目去重并用 DEFAULT_TOPICS 补齐至 n 个。"""
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for t in raw_topics:
+        anchored = memory.normalize_topic_anchor(t)
+        cat = anchored.split('：', 1)[0]
+        if cat and cat not in seen:
+            seen.add(cat)
+            normalized.append(anchored)
+    for fallback in DEFAULT_TOPICS:
+        if len(normalized) >= n:
+            break
+        cat = fallback.split('：', 1)[0]
+        if cat not in seen:
+            seen.add(cat)
+            normalized.append(fallback)
+    return normalized[:n]
+
+
 def generate_topics(jd_text: str, resume_text: str, n: int = 8) -> list:
-    """从 JD + 简历中抽取 n 个面试话题锚点（WBS 4.2, v2）。"""
+    """从 JD + 简历中抽取 n 个面试话题锚点，并强制对齐固定 8 大类目（消除跨场话题漂移）。"""
     llm = models.get_chat_model(temperature=0.3)
+    categories_str = '、'.join(memory.TOPIC_CATEGORIES)
     prompt = (
         '你是资深面试官。根据岗位 JD 和候选人简历/项目经历，抽取面试话题锚点。\n'
         '要求：\n'
         f'1. 共 {n} 个话题，JD 技术要求与候选人项目经历都要覆盖\n'
-        '2. 每个话题一行，格式：名称：一句话说明（例如：模型选型：为什么最终选 YOLOv8n）\n'
-        '3. 名称简短（2-8 字），说明不超过 30 字，话题之间不重叠\n\n'
+        f'2. 话题名称必须严格从以下固定类目中选择（每个类目最多用一次）：{categories_str}\n'
+        '3. 每个话题一行，格式：固定类目：结合简历与JD的一句话具体考察点（说明不超过 30 字）\n\n'
         f'JD：\n{jd_text or "（无）"}\n\n'
         f'候选人简历/项目经历：\n{resume_text or "（无）"}'
     )
     text = llm.invoke(prompt, config={'callbacks': models.get_callbacks()}).content
-    topics = parse_topics(text)
-    # 对话题名去重：LLM 有时会照抄格式模板
-    seen = set()
-    deduped = []
-    for t in topics:
-        name = t.split('：', 1)[0]
-        if name not in seen:
-            seen.add(name)
-            deduped.append(t)
-    topics = deduped
-    if len(topics) < n:
-        topics += [t for t in DEFAULT_TOPICS if t not in topics][: n - len(topics)]
-    return topics[:n]
+    return normalize_topics(parse_topics(text), n=n)
 
 
-def prepare_topics(n: int = 8) -> list:
-    """若 data/ 可用则从中构建话题锚点，否则使用兜底列表。"""
-    jd_text = load_jd()
-    resume_text = load_resume()
+def prepare_topics(
+    n: int = 8, tenant_id: str = app.DEFAULT_TENANT
+) -> list:
+    """若租户 data 目录可用则从中构建归一化话题锚点，否则使用兜底列表。"""
+    jd_text = load_jd(tenant_id=tenant_id)
+    resume_text = load_resume(tenant_id=tenant_id)
     if jd_text or resume_text:
         try:
             return generate_topics(jd_text or '', resume_text or '', n)
@@ -370,13 +419,9 @@ def prepare_topics(n: int = 8) -> list:
     return DEFAULT_TOPICS[:n]
 
 
-def _memory_query() -> str:
-    """记忆检索的 query：目标岗位 + 简历开头 800 字。
-
-    简历决定这场面试问什么，用它能捞到同一话题下的历史弱项；简历为空
-    （直接跑 python agent.py、data/ 是空的）时退化为只按岗位检索。
-    """
-    return f'{DEFAULT_JOB}\n{load_resume(max_chars=800)}'
+def _memory_query(tenant_id: str = app.DEFAULT_TENANT) -> str:
+    """记忆检索的 query：目标岗位 + 对应租户简历开头 800 字。"""
+    return f'{DEFAULT_JOB}\n{load_resume(max_chars=800, tenant_id=tenant_id)}'
 
 
 # ---------------- 决策路由辅助函数（纯函数，可单元测试） ----------------
@@ -785,11 +830,19 @@ def wrap_node(state: InterviewState) -> dict:
         for m in state['messages']
         if m.type == 'human' and re.search(r'\d+(\.\d+)?\s*%?|\d+\s*FPS|mAP', m.content)
     ]
+    tid = app.validate_tenant_id(state.get('tenant_id'))
+    is_default = tid == app.DEFAULT_TENANT
     verification = ''
-    try:
-        verification = verify_answer(' '.join(numeric_answers))
-    except Exception as e:
-        logger.warning('evidence verification failed (%s), skipping', e)
+    if numeric_answers:
+        try:
+            joined = ' '.join(numeric_answers)
+            verification = (
+                verify_answer(joined)
+                if is_default
+                else verify_answer(joined, tenant_id=tid)
+            )
+        except Exception as e:
+            logger.warning('evidence verification failed (%s), skipping', e)
     if verification and '无冲突' not in verification:
         summary += f'\n\n{verification}'
     # Tool calling：让 LLM 决定通过工具导出报告。
@@ -805,39 +858,49 @@ def wrap_node(state: InterviewState) -> dict:
     export_note = ''
     report_file = ''
     for call in tool_msg.tool_calls:
-        # 文件名由程序改写，不用 LLM 填的那个：它不一定照 prompt 说的来，
-        # 而历史记录必须能定位到本场自己的报告文件
-        result = export_report.invoke(dict(call['args'], filename=report_name))
+        # 文件名与租户由程序强制覆写，不信任 LLM 传入的路径
+        invoke_args = dict(call['args'], filename=report_name)
+        if not is_default:
+            invoke_args['tenant_id'] = tid
+        result = export_report.invoke(invoke_args)
         export_note = f'\n\n📄 {result}'
         report_file = report_name
     # 只在有分数时记历史：评分失败的那场没有可比数据，
     # 记进去只会在历史表里多出一行空分数
     if score_data:
-        record_history({
+        hist_entry = {
             'time': time.strftime('%Y-%m-%d %H:%M'),
             'job': DEFAULT_JOB,
+            'tenant_id': tid,
             'rounds': state['round_count'],
             'topics': state['topics'],
             'report': report_file,
             **score_data,
-        })
+        }
+        if is_default:
+            record_history(hist_entry)
+        else:
+            record_history(hist_entry, tenant_id=tid)
     # 全场轮次明细落盘：真实跑一场不该只留下分数，每轮的决策（追问还是切题）、
     # 话题走向和问答原文才是评估面试官表现、复现问题的依据。
     turns = _build_turns(state)
-    save_session({
+    sess_entry = {
         'stamp': stamp,
         'time': time.strftime('%Y-%m-%d %H:%M'),
         'job': DEFAULT_JOB,
+        'tenant_id': tid,
         'rounds': state['round_count'],
         'topics': state['topics'],
         'report': report_file,
         'score': score_data,
         'turns': turns,
-    })
-    # 跨会话记忆：把本场的话题级强弱项写给下一场。
-    # 只影响「下一场问什么」，不参与上面的评分 —— 把记忆喂进评分 prompt
-    # 会让上一场的低分带进下一场，几场下来分数只会单调下滑。
-    memory.remember(turns, DEFAULT_JOB, stamp)
+    }
+    if is_default:
+        save_session(sess_entry)
+        memory.remember(turns, DEFAULT_JOB, stamp)
+    else:
+        save_session(sess_entry, tenant_id=tid)
+        memory.remember(turns, DEFAULT_JOB, stamp, tenant_id=tid)
     text = '\n' + summary + export_note + '\n\n面试结束，感谢作答！'
     return {
         'messages': [AIMessage(content=text)],
@@ -873,8 +936,11 @@ def build_turn_graph():
     return graph.compile()
 
 
-def init_state(topics: list | None = None) -> InterviewState:
+def init_state(
+    topics: list | None = None, tenant_id: str = app.DEFAULT_TENANT
+) -> InterviewState:
     """全新的面试状态。topics 为空 = 由 prepare_node 懒加载抽取。"""
+    tid = app.validate_tenant_id(tenant_id)
     return {
         'messages': [],
         'topics': topics or [],
@@ -887,6 +953,7 @@ def init_state(topics: list | None = None) -> InterviewState:
         'output': '',
         'finished': False,
         'score': {},
+        'tenant_id': tid,
     }
 
 
@@ -894,24 +961,26 @@ def init_state(topics: list | None = None) -> InterviewState:
 
 
 def prepare_node(state: InterviewState) -> dict:
-    """补齐默认值，然后懒加载抽取话题（每个 thread 一次）。
-
-    Harness 的运行可能从稀疏状态启动（空输入，或只有用户的第一条消息），
-    因此所有缺失字段都会在任何代码读取它之前补齐。
-    已结束的面试给出结束提醒，而不是再次问候。
-    """
-    updates = {k: v for k, v in init_state().items() if state.get(k) is None}
+    """补齐默认值，然后按租户懒加载抽取归一化话题与跨会话记忆（每个 thread 一次）。"""
+    tid = app.validate_tenant_id(state.get('tenant_id'))
+    is_default = tid == app.DEFAULT_TENANT
+    updates = {k: v for k, v in init_state(tenant_id=tid).items() if state.get(k) is None}
     if state.get('finished'):
         updates.update(messages=[AIMessage(content=FINISHED_NOTE)], output=FINISHED_NOTE)
         return updates
     if not state.get('topics'):
-        updates['topics'] = prepare_topics()
-        logger.info('topic anchors ready: %d', len(updates['topics']))
-    # 跨会话记忆只在这里检索一次：本场话题在开场就固定了，逐轮重复检索
-    # 等于反复捞同一批数据，白付 embedding 开销。结果存进 state 供决策节点读。
+        updates['topics'] = prepare_topics() if is_default else prepare_topics(tenant_id=tid)
+        logger.info('topic anchors ready (tenant=%s): %d', tid, len(updates['topics']))
+    # 跨会话记忆只在这里按租户检索一次
     if state.get('memory_lines') is None:
-        updates['memory_lines'] = memory.recall(DEFAULT_JOB, _memory_query())
-        logger.info('memory context ready: %d entries', len(updates['memory_lines']))
+        updates['memory_lines'] = (
+            memory.recall(DEFAULT_JOB, _memory_query())
+            if is_default
+            else memory.recall(DEFAULT_JOB, _memory_query(tenant_id=tid), tenant_id=tid)
+        )
+        logger.info(
+            'memory context ready (tenant=%s): %d entries', tid, len(updates['memory_lines'])
+        )
     return updates
 
 
@@ -963,6 +1032,32 @@ def _last_ai_text(result: dict) -> str:
     return ''
 
 
+def get_checkpointer(db_path: str | None = None):
+    """创建 LangGraph 状态持久化 checkpointer。
+
+    优先使用 SqliteSaver（进程重启不丢面试会话）；当未安装
+    langgraph-checkpoint-sqlite 时自动降级为 MemorySaver 并记日志。
+    传 db_path=":memory:" 可强制使用纯内存态（供测试隔离）。
+    """
+    if db_path == ":memory:":
+        return MemorySaver()
+    target = db_path or get_settings().checkpoint_db_path.strip() or os.path.join(
+        app.DATA_DIR, "checkpoints.sqlite"
+    )
+    try:
+        import sqlite3
+        from langgraph.checkpoint.sqlite import SqliteSaver
+
+        os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
+        conn = sqlite3.connect(target, check_same_thread=False)
+        return SqliteSaver(conn)
+    except ImportError:
+        logger.warning(
+            "langgraph-checkpoint-sqlite 未安装，降级为 MemorySaver（重启后会话状态不保留）"
+        )
+        return MemorySaver()
+
+
 def build_interview_graph(checkpointer=None):
     """供 LangGraph Harness 使用的完整面试循环：
 
@@ -993,7 +1088,7 @@ def run_interview():
     logging.basicConfig(
         level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s'
     )
-    graph = build_interview_graph(MemorySaver())
+    graph = build_interview_graph(get_checkpointer())
     config: RunnableConfig = {'configurable': {'thread_id': 'cli'}}
     try:
         result = graph.invoke(init_state(), config)

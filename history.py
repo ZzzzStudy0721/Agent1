@@ -34,6 +34,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 REPORTS_DIR = os.path.join(BASE_DIR, 'reports')
 HISTORY_FILE = os.path.join(REPORTS_DIR, 'history.json')
 DEFAULT_JOB = '默认'
+DEFAULT_TENANT = 'default'
 
 # 复盘的五个评分维度：(字段名, 中文标签)。
 # 放在这里而不是 agent.py，是因为历史记录存的就是这些字段，
@@ -50,16 +51,45 @@ SCORE_DIMENSIONS = [
 logger = logging.getLogger(__name__)
 
 
-def load_history() -> list:
-    """读取全部历史记录，按写入顺序返回；文件缺失或损坏时返回空列表。
+def _normalize_tenant(tenant_id: str | None) -> str:
+    if tenant_id is None or not str(tenant_id).strip():
+        return DEFAULT_TENANT
+    tid = str(tenant_id).strip()
+    if not (tid.isascii() and 1 <= len(tid) <= 64 and all(c.isalnum() or c in '_-' for c in tid)):
+        raise ValueError(f'非法 tenant_id {tid!r}')
+    return tid
+
+
+def get_tenant_reports_dir(tenant_id: str = DEFAULT_TENANT) -> str:
+    """获取指定租户的报告根目录；default 租户保持 REPORTS_DIR 兼容既有单机路径。"""
+    tid = _normalize_tenant(tenant_id)
+    if tid == DEFAULT_TENANT:
+        return REPORTS_DIR
+    return os.path.join(REPORTS_DIR, 'tenants', tid)
+
+
+def _history_path(tenant_id: str = DEFAULT_TENANT) -> str:
+    tid = _normalize_tenant(tenant_id)
+    if tid == DEFAULT_TENANT:
+        return HISTORY_FILE
+    return os.path.join(get_tenant_reports_dir(tid), 'history.json')
+
+
+def load_history(tenant_id: str = DEFAULT_TENANT) -> list:
+    """读取指定租户的全部历史记录，按写入顺序返回；文件缺失或损坏时返回空列表。
 
     读取失败不能让页面崩掉——历史记录是附加价值，
     最坏情况也就是看起来「还没练过」。
     """
-    if not os.path.isfile(HISTORY_FILE):
+    try:
+        target_file = _history_path(tenant_id)
+    except ValueError as e:
+        logger.warning('invalid tenant_id in load_history (%s)', e)
+        return []
+    if not os.path.isfile(target_file):
         return []
     try:
-        with open(HISTORY_FILE, encoding='utf-8') as f:
+        with open(target_file, encoding='utf-8') as f:
             data = json.load(f)
     except (OSError, json.JSONDecodeError) as e:
         logger.warning('history file unreadable (%s), treating as empty', e)
@@ -70,24 +100,25 @@ def load_history() -> list:
     return [e for e in data if isinstance(e, dict)]
 
 
-def record_history(entry: dict) -> None:
-    """把一场面试的成绩追加到 reports/history.json。
+def record_history(entry: dict, tenant_id: str = DEFAULT_TENANT) -> None:
+    """把一场面试的成绩追加到对应租户的 history.json。
 
     写入失败只记日志、不抛异常：面试已经跑完了，不能因为存历史失败
     把收尾流程弄崩（调用方在 graph 节点里）。
     """
     try:
-        os.makedirs(REPORTS_DIR, exist_ok=True)
-        history = load_history()
+        target_file = _history_path(tenant_id)
+        os.makedirs(os.path.dirname(target_file), exist_ok=True)
+        history = load_history(tenant_id=tenant_id)
         history.append(entry)
-        with open(HISTORY_FILE, 'w', encoding='utf-8') as f:
+        with open(target_file, 'w', encoding='utf-8') as f:
             json.dump(history, f, ensure_ascii=False, indent=2)
     except Exception as e:
         logger.warning('failed to record interview history (%s)', e)
 
 
-def save_session(session: dict) -> str:
-    """把一场面试的完整轮次明细落盘到 reports/sessions/，返回文件路径。
+def save_session(session: dict, tenant_id: str = DEFAULT_TENANT) -> str:
+    """把一场面试的完整轮次明细落盘到对应租户的 sessions/ 目录，返回文件路径。
 
     与 record_history 的区别：那是每场的成绩摘要（一行一条，供 UI 画图），
     这是全场对话明细（每轮的决策、话题、提问、回答），供离线评估脚本
@@ -97,7 +128,8 @@ def save_session(session: dict) -> str:
     把收尾流程弄崩（调用方在 graph 节点里）。
     """
     try:
-        sessions_dir = os.path.join(REPORTS_DIR, 'sessions')
+        base = get_tenant_reports_dir(tenant_id)
+        sessions_dir = os.path.join(base, 'sessions')
         os.makedirs(sessions_dir, exist_ok=True)
         stamp = session.get('stamp') or time.strftime('%Y%m%d_%H%M')
         path = os.path.join(sessions_dir, f'session_{stamp}.json')
@@ -108,13 +140,19 @@ def save_session(session: dict) -> str:
         logger.warning('failed to save session (%s)', e)
         return ''
 
-def load_sessions() -> list:
-    """读取全部会话明细，按文件名排序（即时间顺序）；目录缺失时返回空列表。
+
+def load_sessions(tenant_id: str = DEFAULT_TENANT) -> list:
+    """读取指定租户的全部会话明细，按文件名排序（即时间顺序）；目录缺失时返回空列表。
 
     与 load_history 一样，读取失败不能让调用方崩掉 —— 最坏情况
     也就是「还没有可评估的会话」。
     """
-    sessions_dir = os.path.join(REPORTS_DIR, 'sessions')
+    try:
+        base = get_tenant_reports_dir(tenant_id)
+    except ValueError as e:
+        logger.warning('invalid tenant_id in load_sessions (%s)', e)
+        return []
+    sessions_dir = os.path.join(base, 'sessions')
     if not os.path.isdir(sessions_dir):
         return []
     out = []

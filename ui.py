@@ -113,7 +113,7 @@ elif page == "🎤 模拟面试":
         # 同时也告诉用户这个按钮为什么慢。
         import agent
 
-        graph = agent.build_interview_graph(MemorySaver())
+        graph = agent.build_interview_graph(agent.get_checkpointer())
         config: Any = {"configurable": {"thread_id": uuid.uuid4().hex}}
         with st.spinner("正在加载模型并抽取话题锚点（首次约 1-2 分钟）…"):
             result = graph.invoke(agent.init_state(), config)

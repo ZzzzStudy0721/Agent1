@@ -18,14 +18,29 @@ def tokenize(text: str) -> list:
 
 
 class BM25Index:
-    """基于文档 chunk 的内存 BM25 关键词索引。"""
+    """基于文档 chunk 的内存 BM25 关键词索引（支持空库启动与单文档增量更新）。"""
 
     def __init__(self, chunks: list):
-        self.chunks = chunks
-        self.bm25 = BM25Okapi([tokenize(c.page_content) for c in chunks])
+        self.chunks = list(chunks)
+        self._rebuild()
+
+    def _rebuild(self) -> None:
+        if not self.chunks:
+            self.bm25 = None
+        else:
+            self.bm25 = BM25Okapi([tokenize(c.page_content) for c in self.chunks])
+
+    def upsert(self, source: str, new_chunks: list) -> None:
+        """按 source 增量替换内存中的 chunk 并刷新 BM25 词频统计，无需重读磁盘。"""
+        kept = [c for c in self.chunks if c.metadata.get("source") != source]
+        kept.extend(new_chunks)
+        self.chunks = kept
+        self._rebuild()
 
     def search(self, query: str, top_k: int = CANDIDATE_K) -> list:
-        """基于关键词词频的召回，按 BM25 分数排序。"""
+        """基于关键词词频的召回，按 BM25 分数排序；空库安全返回空列表。"""
+        if not self.bm25 or not self.chunks:
+            return []
         scores = self.bm25.get_scores(tokenize(query))
         ranked = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
         return [self.chunks[i] for i in ranked[:top_k]]

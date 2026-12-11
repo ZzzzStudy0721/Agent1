@@ -5,6 +5,7 @@ langchain-chroma
 langchain-text-splitters
 langchain-openai
 langgraph
+langgraph-checkpoint-sqlite
 langgraph-cli[inmem]
 chromadb
 sentence-transformers

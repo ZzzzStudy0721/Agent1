@@ -1,0 +1,11 @@
+.git
+.github
+.pytest_cache
+.langgraph_api
+__pycache__
+*.pyc
+.env
+.env.bak
+chroma_db/
+reports/
+*.sqlite

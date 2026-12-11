@@ -73,10 +73,10 @@ def get_chat_model(temperature: float = 0.1) -> BaseChatModel:
             api_key=s.chat_api_key,
             temperature=temperature,
             max_retries=2,
-            timeout=120,
+            timeout=s.llm_timeout_sec,
         )
     return init_chat_model(
-        s.chat_model, temperature=temperature, max_retries=2, timeout=120
+        s.chat_model, temperature=temperature, max_retries=2, timeout=s.llm_timeout_sec
     )
 
 
@@ -96,14 +96,14 @@ def get_judge_model(temperature: float = 0.0) -> BaseChatModel:
             api_key=s.judge_api_key,
             temperature=temperature,
             max_retries=2,
-            timeout=120,
+            timeout=s.llm_timeout_sec,
         )
     if s.judge_model.startswith("deepseek") and not s.deepseek_api_key:
         raise ValueError(
             "DEEPSEEK_API_KEY is not set: the default judge needs it (see README section 2)"
         )
     return init_chat_model(
-        s.judge_model, temperature=temperature, max_retries=2, timeout=120
+        s.judge_model, temperature=temperature, max_retries=2, timeout=s.llm_timeout_sec
     )
 
 
