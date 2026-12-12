@@ -10,6 +10,7 @@ import logging
 import os
 import sys
 import time
+import uuid
 
 from dotenv import load_dotenv
 
@@ -37,6 +38,7 @@ logger = logging.getLogger(__name__)
 _pipeline = None  # 兼容旧测试哨兵（设为 None 时触发租户索引缓存失效）
 _shared_models = None  # 全局共享重型模型单例：(embeddings, reranker, llm)
 _tenant_indexes: dict[str, tuple[Chroma, retrieval.BM25Index]] = {}  # 租户隔离索引：tenant_id -> (store, bm25)
+_interview_graph = None  # 全局共享持久化 LangGraph 面试状态机单例
 _pipeline_lock = asyncio.Lock()  # 保护索引初始化与增量更新的并发安全
 
 
@@ -235,6 +237,46 @@ class ChatRequest(BaseModel):
     question: str
 
 
+class InterviewStartRequest(BaseModel):
+    job: str = "默认"
+    topics: list[str] | None = None
+
+
+class InterviewReplyRequest(BaseModel):
+    answer: str
+
+
+def _get_interview_graph():
+    """懒加载持久化面试状态机单例，支持跨请求按 thread_id 恢复多轮面试。"""
+    global _interview_graph
+    if _interview_graph is None:
+        import agent
+
+        _interview_graph = agent.build_interview_graph(agent.get_checkpointer())
+    return _interview_graph
+
+
+def _format_interview_payload(thread_id: str, tenant_id: str, result: dict) -> dict:
+    import agent
+
+    topics = result.get("topics") or []
+    cur_idx = result.get("current_topic") or 0
+    cur_topic = topics[cur_idx - 1] if 1 <= cur_idx <= len(topics) else ""
+    return {
+        "thread_id": thread_id,
+        "tenant_id": tenant_id,
+        "job": result.get("job") or "默认",
+        "message": agent._last_ai_text(result),
+        "round_count": result.get("round_count", 0),
+        "current_topic_index": cur_idx,
+        "current_topic": cur_topic,
+        "covered_topics": result.get("covered_topics") or [],
+        "topics": topics,
+        "finished": bool(result.get("finished", False)),
+        "score": result.get("score") or {},
+    }
+
+
 def _sse(payload: dict) -> str:
     """格式化一条 server-sent event。"""
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
@@ -309,6 +351,7 @@ async def chat(
                         break
                     yield _sse({"chunk": chunk})
             _llm_breaker.record_success()
+            yield _sse({"sources": app.format_sources(docs)})
             yield _sse({"done": True})
         except TimeoutError:
             _llm_breaker.record_failure(cfg.cb_failure_threshold)
@@ -360,6 +403,16 @@ async def upload(
     return result
 
 
+@fastapi_app.get(
+    "/documents",
+    dependencies=[Depends(_verify_api_key), Depends(_enforce_rate_limit)],
+)
+async def list_documents(tenant_id: str = Depends(_resolve_tenant_id)) -> dict:
+    """列出当前租户知识库中的全部已存文档及元信息。"""
+    docs = await asyncio.to_thread(app.list_tenant_documents, tenant_id)
+    return {"tenant_id": tenant_id, "documents": docs}
+
+
 @fastapi_app.delete(
     "/documents/{filename}",
     dependencies=[Depends(_verify_api_key), Depends(_enforce_rate_limit)],
@@ -377,3 +430,113 @@ async def delete_document(
     if result is None:
         raise HTTPException(status_code=404, detail="文档不存在")
     return result
+
+
+@fastapi_app.post(
+    "/interview/start",
+    dependencies=[Depends(_verify_api_key), Depends(_enforce_rate_limit)],
+)
+async def interview_start(
+    req: InterviewStartRequest,
+    tenant_id: str = Depends(_resolve_tenant_id),
+) -> dict:
+    """开启一场新的持久化多轮模拟面试会话（按租户与目标岗位隔离）。"""
+    cfg = get_settings()
+    if not _llm_breaker.allow_request(cfg.cb_failure_threshold, cfg.cb_recovery_sec):
+        raise HTTPException(status_code=503, detail="上游模型服务熔断保护中，请稍后重试")
+
+    def _start_sync():
+        import agent
+
+        graph = _get_interview_graph()
+        thread_id = f"{tenant_id}__{uuid.uuid4().hex}"
+        config = {"configurable": {"thread_id": thread_id}}
+        init = agent.init_state(topics=req.topics, tenant_id=tenant_id, job=req.job)
+        result = graph.invoke(init, config)
+        return thread_id, result
+
+    try:
+        thread_id, result = await asyncio.wait_for(
+            asyncio.to_thread(_start_sync),
+            timeout=cfg.llm_stream_timeout_sec,
+        )
+        _llm_breaker.record_success()
+    except TimeoutError as e:
+        _llm_breaker.record_failure(cfg.cb_failure_threshold)
+        raise HTTPException(status_code=504, detail="面试初始化超时，请稍后重试") from e
+    except Exception as e:
+        _llm_breaker.record_failure(cfg.cb_failure_threshold)
+        logger.exception("interview start failed (tenant=%s): %s", tenant_id, e)
+        raise HTTPException(status_code=503, detail="面试官启动失败，请稍后重试") from e
+
+    return _format_interview_payload(thread_id, tenant_id, result)
+
+
+@fastapi_app.post(
+    "/interview/{thread_id}/reply",
+    dependencies=[Depends(_verify_api_key), Depends(_enforce_rate_limit)],
+)
+async def interview_reply(
+    thread_id: str,
+    req: InterviewReplyRequest,
+    tenant_id: str = Depends(_resolve_tenant_id),
+) -> dict:
+    """向指定 thread_id 提交候选人回答（传 quit / __finish__ 可主动触发提前复盘收尾）。"""
+    if not thread_id.startswith(f"{tenant_id}__"):
+        raise HTTPException(status_code=404, detail="面试会话不存在或无权访问")
+    if not req.answer or not req.answer.strip():
+        raise HTTPException(status_code=400, detail="回答内容不能为空")
+
+    cfg = get_settings()
+    if not _llm_breaker.allow_request(cfg.cb_failure_threshold, cfg.cb_recovery_sec):
+        raise HTTPException(status_code=503, detail="上游模型服务熔断保护中，请稍后重试")
+
+    def _reply_sync():
+        from langgraph.types import Command
+
+        graph = _get_interview_graph()
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = graph.get_state(config)
+        if not snapshot or not snapshot.values:
+            return None
+        return graph.invoke(Command(resume=req.answer.strip()), config)
+
+    try:
+        result = await asyncio.wait_for(
+            asyncio.to_thread(_reply_sync),
+            timeout=cfg.llm_stream_timeout_sec,
+        )
+    except TimeoutError as e:
+        _llm_breaker.record_failure(cfg.cb_failure_threshold)
+        raise HTTPException(status_code=504, detail="面试官响应超时，请稍后重试") from e
+    except Exception as e:
+        _llm_breaker.record_failure(cfg.cb_failure_threshold)
+        logger.exception("interview reply failed (thread=%s): %s", thread_id, e)
+        raise HTTPException(status_code=503, detail="面试官响应失败，请稍后重试") from e
+
+    if result is None:
+        raise HTTPException(status_code=404, detail="面试会话不存在或已过期")
+    _llm_breaker.record_success()
+    return _format_interview_payload(thread_id, tenant_id, result)
+
+
+@fastapi_app.get(
+    "/interview/history",
+    dependencies=[Depends(_verify_api_key), Depends(_enforce_rate_limit)],
+)
+async def interview_history(
+    job: str | None = None,
+    tenant_id: str = Depends(_resolve_tenant_id),
+) -> dict:
+    """读取当前租户的历史面试成绩列表（支持按岗位标签 job 筛选）。"""
+    import history
+
+    entries = await asyncio.to_thread(
+        lambda: history.load_history()
+        if tenant_id == app.DEFAULT_TENANT
+        else history.load_history(tenant_id=tenant_id)
+    )
+    if job and job.strip():
+        target_job = job.strip()
+        entries = [e for e in entries if e.get("job") == target_job]
+    return {"tenant_id": tenant_id, "count": len(entries), "entries": entries}

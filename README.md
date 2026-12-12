@@ -12,6 +12,7 @@
 
 - **混合检索**：BM25 关键词召回 + 向量语义召回，RRF（k=60）融合排序
 - **重排精排**：本地 CrossEncoder（bge-reranker-base）对候选精排
+- **端到端可用交互体验（UI & HTTP 全栈闭环）**：问答流式返回结构化 `[1]` 原文引用卡片（文件名 + 原文摘录可折叠核查），侧边栏支持知识库文档列表查看、一键删除与 `.docx` 自动解析入库；面试页支持**多工作空间（租户）与多目标岗位切换**、实时轮次/话题覆盖进度条、随时**提前结束并生成复盘报告**、五维均分进步趋势折线图与能力雷达图，以及复盘报告在线预览与 `.md` 一键下载；FastAPI 同步暴露完整 HTTP 面试状态机接口（`/interview/start`、`/interview/{thread_id}/reply`、`/interview/history`）
 - **流式输出 + 生产级接口治理**：`/chat` 走 SSE 边生成边返回；支持 `X-API-Key` 常量时间鉴权、按客户端 IP 滑动窗口限流（`429 Retry-After`）、上传文件大小上限校验（`413`）、`/health` 健康探针，以及检索超时（`504`）+ 上游 LLM 三态熔断器（`closed → open → half_open`）与本地拒答优雅降级
 - **多租户隔离 + 单文档增量索引**：支持通过 `X-Tenant-ID` 隔离物理文档目录、Chroma collection、BM25 内存索引、面试历史与跨会话记忆（重型 Embedding/Reranker 权重全局共享一份）；基于文档短 SHA-256 指纹做单文档增量 `upsert`（未改动文件幂等跳过零重算，彻底告别 `delete_collection` 全量重建）及 `DELETE /documents/{filename}` 精确删除
 - **Langfuse 追踪**：配置 key 后所有 LLM 调用自动上报 trace（token 成本、延迟）；未配置零开销
@@ -194,7 +195,7 @@ python evaluation/judge_calibration.py # judge 跨模型一致性校准：与第
 python memory.py                  # 回填历史会话为记忆条目（冷启动跑一次，重复跑会跳过已回填场次）
 ```
 
-CI：`.github/workflows/tests.yml`，push 后 GitHub Actions 自动跑（共 201 条测试用例；无 key 自动跑 186 条纯逻辑与架构用例，配 `DEEPSEEK_API_KEY` secret 后连 live 测试一起全跑）。
+CI：`.github/workflows/tests.yml`，push 后 GitHub Actions 自动跑（共 206 条测试用例；无 key 自动跑 191 条纯逻辑与架构用例，配 `DEEPSEEK_API_KEY` secret 后连 live 测试一起全跑）。
 
 ## 项目结构
 

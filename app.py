@@ -297,6 +297,47 @@ def retrieve(query: str, vectorstore: Chroma, top_k: int = TOP_K) -> list:
     return vectorstore.similarity_search(query, k=top_k)
 
 
+def list_tenant_documents(
+    tenant_id: str = DEFAULT_TENANT, base_dir: str | None = None
+) -> list[dict]:
+    """列出指定租户知识库目录下的全部有效文档元信息（按文件名排序）。"""
+    target_dir = get_tenant_data_dir(tenant_id, base_dir=base_dir)
+    if not os.path.isdir(target_dir):
+        return []
+    docs = []
+    for name in sorted(os.listdir(target_dir)):
+        path = os.path.join(target_dir, name)
+        if not os.path.isfile(path) or not name.endswith(('.md', '.txt', '.pdf')):
+            continue
+        stat = os.stat(path)
+        docs.append(
+            {
+                'name': name,
+                'size_bytes': stat.st_size,
+                'updated_at': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(stat.st_mtime)),
+            }
+        )
+    return docs
+
+
+def format_sources(context_docs: list, max_snippet_chars: int = 140) -> list[dict]:
+    """提取检索命中文档的引用编号、文件名与原文摘要，供前端展示可核查出处。"""
+    sources = []
+    for idx, doc in enumerate(context_docs or [], 1):
+        meta = getattr(doc, 'metadata', None) or {}
+        snippet = ' '.join(str(getattr(doc, 'page_content', '')).split())
+        if len(snippet) > max_snippet_chars:
+            snippet = snippet[:max_snippet_chars] + '…'
+        sources.append(
+            {
+                'id': idx,
+                'source': meta.get('source', '未知文档'),
+                'snippet': snippet,
+            }
+        )
+    return sources
+
+
 def _build_messages(query: str, context_docs: list) -> list:
     """构建生成回答所用的 prompt messages（流式与非流式共用）。"""
     numbered = '\n\n'.join(f'[{i}] {d.page_content}' for i, d in enumerate(context_docs, 1))

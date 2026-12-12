@@ -61,6 +61,7 @@ logger = logging.getLogger(__name__)
 
 MAX_ROUNDS = 20  # 面试官轮数的硬上限（guardrail）
 MAX_FOLLOWUPS = 3  # 每个话题追问轮数的硬上限（guardrail）
+EARLY_EXIT_COMMANDS = ('quit', 'exit', 'q', '结束面试', '__finish__')
 
 # 回答充分性硬规则：字数低于阈值、或命中回避话术，就强制追问。
 # 实测 LLM 决策会把「候选人答不出来」读成「这个话题聊透了」，
@@ -191,6 +192,7 @@ class InterviewState(TypedDict):
     score: dict  # 复盘的 InterviewScore.model_dump()，未结束/评分失败时为空
     memory_lines: list  # 开场检索到的跨会话记忆（memory.recall 的返回值），供决策节点读
     tenant_id: str  # 租户标识（默认 default），隔离知识库、历史记录与跨会话记忆
+    job: str  # 目标岗位标签（默认「默认」），隔离不同求职方向的历史成绩与跨场记忆
 
 
 @tool
@@ -419,9 +421,12 @@ def prepare_topics(
     return DEFAULT_TOPICS[:n]
 
 
-def _memory_query(tenant_id: str = app.DEFAULT_TENANT) -> str:
+def _memory_query(
+    tenant_id: str = app.DEFAULT_TENANT, job: str = DEFAULT_JOB
+) -> str:
     """记忆检索的 query：目标岗位 + 对应租户简历开头 800 字。"""
-    return f'{DEFAULT_JOB}\n{load_resume(max_chars=800, tenant_id=tenant_id)}'
+    job_label = (job or DEFAULT_JOB).strip() or DEFAULT_JOB
+    return f'{job_label}\n{load_resume(max_chars=800, tenant_id=tenant_id)}'
 
 
 # ---------------- 决策路由辅助函数（纯函数，可单元测试） ----------------
@@ -536,7 +541,9 @@ def route_after_decision(state: InterviewState) -> str:
 
 
 def route_start(state: InterviewState) -> str:
-    """硬性的 wrap guardrails，在 LLM decision 节点运行前检查。"""
+    """硬性的 wrap guardrails，在 LLM decision 节点运行前检查（支持候选人主动提前收尾复盘）。"""
+    if (state.get('decision') or {}).get('action') == 'end':
+        return 'wrap'
     if state['round_count'] >= MAX_ROUNDS:
         return 'wrap'
     if len(state['covered_topics']) >= len(state['topics']):
@@ -831,6 +838,7 @@ def wrap_node(state: InterviewState) -> dict:
         if m.type == 'human' and re.search(r'\d+(\.\d+)?\s*%?|\d+\s*FPS|mAP', m.content)
     ]
     tid = app.validate_tenant_id(state.get('tenant_id'))
+    job_name = (state.get('job') or DEFAULT_JOB).strip() or DEFAULT_JOB
     is_default = tid == app.DEFAULT_TENANT
     verification = ''
     if numeric_answers:
@@ -870,7 +878,7 @@ def wrap_node(state: InterviewState) -> dict:
     if score_data:
         hist_entry = {
             'time': time.strftime('%Y-%m-%d %H:%M'),
-            'job': DEFAULT_JOB,
+            'job': job_name,
             'tenant_id': tid,
             'rounds': state['round_count'],
             'topics': state['topics'],
@@ -887,7 +895,7 @@ def wrap_node(state: InterviewState) -> dict:
     sess_entry = {
         'stamp': stamp,
         'time': time.strftime('%Y-%m-%d %H:%M'),
-        'job': DEFAULT_JOB,
+        'job': job_name,
         'tenant_id': tid,
         'rounds': state['round_count'],
         'topics': state['topics'],
@@ -897,10 +905,10 @@ def wrap_node(state: InterviewState) -> dict:
     }
     if is_default:
         save_session(sess_entry)
-        memory.remember(turns, DEFAULT_JOB, stamp)
+        memory.remember(turns, job_name, stamp)
     else:
         save_session(sess_entry, tenant_id=tid)
-        memory.remember(turns, DEFAULT_JOB, stamp, tenant_id=tid)
+        memory.remember(turns, job_name, stamp, tenant_id=tid)
     text = '\n' + summary + export_note + '\n\n面试结束，感谢作答！'
     return {
         'messages': [AIMessage(content=text)],
@@ -937,10 +945,13 @@ def build_turn_graph():
 
 
 def init_state(
-    topics: list | None = None, tenant_id: str = app.DEFAULT_TENANT
+    topics: list | None = None,
+    tenant_id: str = app.DEFAULT_TENANT,
+    job: str = DEFAULT_JOB,
 ) -> InterviewState:
     """全新的面试状态。topics 为空 = 由 prepare_node 懒加载抽取。"""
     tid = app.validate_tenant_id(tenant_id)
+    job_label = (job or DEFAULT_JOB).strip() or DEFAULT_JOB
     return {
         'messages': [],
         'topics': topics or [],
@@ -954,6 +965,7 @@ def init_state(
         'finished': False,
         'score': {},
         'tenant_id': tid,
+        'job': job_label,
     }
 
 
@@ -961,25 +973,35 @@ def init_state(
 
 
 def prepare_node(state: InterviewState) -> dict:
-    """补齐默认值，然后按租户懒加载抽取归一化话题与跨会话记忆（每个 thread 一次）。"""
+    """补齐默认值，然后按租户+岗位懒加载抽取归一化话题与跨会话记忆（每个 thread 一次）。"""
     tid = app.validate_tenant_id(state.get('tenant_id'))
+    job_name = (state.get('job') or DEFAULT_JOB).strip() or DEFAULT_JOB
     is_default = tid == app.DEFAULT_TENANT
-    updates = {k: v for k, v in init_state(tenant_id=tid).items() if state.get(k) is None}
+    updates = {
+        k: v
+        for k, v in init_state(tenant_id=tid, job=job_name).items()
+        if state.get(k) is None
+    }
     if state.get('finished'):
         updates.update(messages=[AIMessage(content=FINISHED_NOTE)], output=FINISHED_NOTE)
         return updates
     if not state.get('topics'):
         updates['topics'] = prepare_topics() if is_default else prepare_topics(tenant_id=tid)
-        logger.info('topic anchors ready (tenant=%s): %d', tid, len(updates['topics']))
-    # 跨会话记忆只在这里按租户检索一次
+        logger.info('topic anchors ready (tenant=%s, job=%s): %d', tid, job_name, len(updates['topics']))
+    # 跨会话记忆只在这里按租户+岗位检索一次
     if state.get('memory_lines') is None:
         updates['memory_lines'] = (
-            memory.recall(DEFAULT_JOB, _memory_query())
+            memory.recall(job_name, _memory_query(job=job_name))
             if is_default
-            else memory.recall(DEFAULT_JOB, _memory_query(tenant_id=tid), tenant_id=tid)
+            else memory.recall(
+                job_name, _memory_query(tenant_id=tid, job=job_name), tenant_id=tid
+            )
         )
         logger.info(
-            'memory context ready (tenant=%s): %d entries', tid, len(updates['memory_lines'])
+            'memory context ready (tenant=%s, job=%s): %d entries',
+            tid,
+            job_name,
+            len(updates['memory_lines']),
         )
     return updates
 
@@ -990,15 +1012,17 @@ def greet_node(state: InterviewState) -> dict:
 
 
 def wait_human_node(state: InterviewState) -> dict:
-    """暂停等待候选人回答；Harness UI（或 CLI 驱动器）用回答文本
-    恢复图的执行。"""
+    """暂停等待候选人回答；收到 quit / __finish__ 等收尾指令时直接触发 wrap 复盘而不污染对话记录。"""
     answer = interrupt('等待候选人回答')
-    hits = _scan_injection(answer)
+    cleaned = str(answer or '').strip()
+    if cleaned.lower() in EARLY_EXIT_COMMANDS:
+        return {'decision': {'action': 'end', 'topic_index': 0}}
+    hits = _scan_injection(cleaned)
     if hits:
         logger.warning(
             '回答中检测到疑似注入特征 %s（第 %d 轮）', hits, state['round_count'] + 1
         )
-    return {'messages': [HumanMessage(content=answer)]}
+    return {'messages': [HumanMessage(content=cleaned)]}
 
 
 def route_prepare(state: InterviewState) -> str:

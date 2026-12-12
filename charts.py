@@ -59,3 +59,53 @@ def ability_radar(entries: list, index: int):
         margin={'l': 60, 'r': 60, 't': 40, 'b': 40},
     )
     return fig
+
+
+def score_trend(entries: list):
+    """把多场面试的五维均分与各维走势画成折线图（至少 1 场即可渲染，>=2 场展示进步曲线）。"""
+    import plotly.graph_objects as go
+
+    x_labels = [
+        f"#{i + 1} {e.get('time', '')[-5:] or str(i + 1)}"
+        for i, e in enumerate(entries)
+    ]
+    fig = go.Figure()
+
+    # 总均分主线（加粗突出整体趋势）
+    averages = []
+    for e in entries:
+        vals = _scores(e)
+        averages.append(round(sum(vals) / len(vals), 2) if vals else 0.0)
+    fig.add_trace(
+        go.Scatter(
+            x=x_labels,
+            y=averages,
+            mode='lines+markers',
+            name='五维均分',
+            line={'width': 3},
+        )
+    )
+
+    for key, label in SCORE_DIMENSIONS:
+        fig.add_trace(
+            go.Scatter(
+                x=x_labels,
+                y=[
+                    e.get(key) if isinstance(e.get(key), (int, float)) else 0
+                    for e in entries
+                ],
+                mode='lines+markers',
+                name=label,
+                line={'width': 1.5, 'dash': 'dot'},
+                visible='legendonly',
+            )
+        )
+
+    fig.update_layout(
+        yaxis={'range': [0, 10.5], 'dtick': 2, 'title': '得分'},
+        xaxis={'title': '场次'},
+        showlegend=True,
+        height=320,
+        margin={'l': 40, 'r': 30, 't': 30, 'b': 40},
+    )
+    return fig

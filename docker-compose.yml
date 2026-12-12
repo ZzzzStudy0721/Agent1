@@ -23,6 +23,8 @@ services:
     container_name: interview-agent-ui
     env_file:
       - .env
+    environment:
+      - API_BASE_URL=http://api:8000
     command: ["streamlit", "run", "ui.py", "--server.address=0.0.0.0", "--server.port=8501"]
     ports:
       - "8501:8501"
